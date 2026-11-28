@@ -1,0 +1,6 @@
+__pycache__/*
+venv/*
+.env
+.tio.tokens.json
+tokens.*
+names.txt
