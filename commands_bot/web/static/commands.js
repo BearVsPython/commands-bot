@@ -5,6 +5,7 @@
     let commands = [];
     let actionTypes = [];
     let actionTypesByName = new Map();
+    let permissions = [];
     let newCommandActions = [];
     let stateValues = {};
     let commandSaveTimer;
@@ -301,16 +302,16 @@
     }
 
     function populatePermissionOptions(select, selectedPermission) {
-      select.title = "Choose who can use this command: everyone, moderators, or VIPs and moderators.";
-      for (const [value, labelText] of [
-        ["everyone", "Everyone"],
-        ["moderators", "Moderators"],
-        ["vips", "VIPs or moderators"]
-      ]) {
+      select.replaceChildren();
+      select.title = permissions
+        .map((permission) => `${permission.label}: ${permission.description}`)
+        .join(" ");
+      for (const permission of permissions) {
         const option = document.createElement("option");
-        option.value = value;
-        option.textContent = labelText;
-        option.selected = value === selectedPermission;
+        option.value = permission.value;
+        option.textContent = permission.label;
+        option.title = permission.description;
+        option.selected = permission.value === selectedPermission;
         select.append(option);
       }
     }
@@ -469,28 +470,36 @@
       setEditorEnabled(false);
       setStatus("Loading...");
       try {
-        const [commandsResponse, stateResponse, actionTypesResponse] = await Promise.all([
+        const [commandsResponse, stateResponse, actionTypesResponse, permissionsResponse] = await Promise.all([
           fetch("/api/commands"),
           fetch("/api/state"),
-          fetch("/api/action-types")
+          fetch("/api/action-types"),
+          fetch("/api/permissions")
         ]);
-        if (!commandsResponse.ok || !stateResponse.ok || !actionTypesResponse.ok) {
-          throw new Error("Could not load commands, state, and action types.");
+        if (!commandsResponse.ok || !stateResponse.ok || !actionTypesResponse.ok || !permissionsResponse.ok) {
+          throw new Error("Could not load commands, state, action types, and permissions.");
         }
         commands = await commandsResponse.json();
         stateValues = await stateResponse.json();
         actionTypes = await actionTypesResponse.json();
+        permissions = await permissionsResponse.json();
         if (!Array.isArray(actionTypes) || actionTypes.length === 0) {
           throw new Error("No command action types are available.");
         }
+        if (!Array.isArray(permissions) || permissions.length === 0) {
+          throw new Error("No command permissions are available.");
+        }
         actionTypesByName = new Map(actionTypes.map((definition) => [definition.type, definition]));
+        populatePermissionOptions(document.querySelector("#new-command-permission"), "everyone");
         commandDirty = false;
         stateDirty = false;
         dataLoaded = true;
         document.querySelector("#retry-commands").hidden = true;
         render();
         setEditorEnabled(true);
-        setStatus(`${commands.length} commands and ${Object.keys(stateValues).length} state variables loaded.`);
+        setStatus(
+          `${commands.length} commands, ${Object.keys(stateValues).length} state variables, and ${permissions.length} permissions loaded.`
+        );
       } catch (error) {
         setEditorEnabled(dataLoaded);
         setStatus(error.message, true);
@@ -541,7 +550,6 @@
       }
     });
 
-    populatePermissionOptions(document.querySelector("#new-command-permission"), "everyone");
     renderNewCommandActions();
     enableActionReordering(newCommandActionsList, () => {
       try {
@@ -569,7 +577,7 @@
         const enabled = document.querySelector("#new-command-enabled").value === "true";
         const actions = readActionList(newCommandActionsList);
         commands = readCommandsForm();
-        commands.push({
+        commands.unshift({
           name,
           permission,
           actions,
@@ -595,7 +603,6 @@
         if (revision === commandSaveRevision) {
           const message = `Autosave failed: ${error.message}`;
           setStatus(message, true);
-          window.alert(message);
         }
         return;
       }
@@ -621,7 +628,6 @@
             document.querySelector("#retry-commands").hidden = false;
             const message = `Autosave failed: ${error.message}`;
             setStatus(message, true);
-            window.alert(message);
           }
         }
       };

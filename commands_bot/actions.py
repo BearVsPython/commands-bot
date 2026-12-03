@@ -147,8 +147,10 @@ class ChatMessageAction(CommandAction):
                 raise ValueError(
                     f"{cls.label} action on !{command_name} references missing state variable '{reference}'."
                 )
-            if isinstance(value, (list, dict)):
-                raise ValueError(f"{cls.label} action on !{command_name} can only display scalar state variables.")
+            if isinstance(value, dict):
+                raise ValueError(
+                    f"{cls.label} action on !{command_name} can display only scalar or list state variables."
+                )
 
         return {"type": cls.action_type, "response": response}
 
@@ -165,7 +167,7 @@ class ChatMessageAction(CommandAction):
 class ReplyAction(ChatMessageAction):
     action_type = "reply"
     label = "Reply"
-    description = "Send a chat reply. Supports {user}, {args}, and scalar {state.variable_name} values."
+    description = "Send a chat reply. Supports {user}, {args}, scalar state values, and comma-separated lists."
     response_mode = "reply"
     default_for_new_command = True
     fields = (
@@ -175,7 +177,7 @@ class ReplyAction(ChatMessageAction):
             "control": "textarea",
             "default": "Hi {user}!",
             "max_length": 450,
-            "title": "Use {user}, {args}, or {state.variable_name} for a scalar state value.",
+            "title": "Use {user}, {args}, or {state.variable_name} for a scalar or comma-separated list value.",
         },
     )
 
@@ -192,7 +194,7 @@ class SendAction(ChatMessageAction):
             "control": "textarea",
             "default": "Hi {user}!",
             "max_length": 450,
-            "title": "Use {user}, {args}, or {state.variable_name} for a scalar state value.",
+            "title": "Use {user}, {args}, or {state.variable_name} for a scalar or comma-separated list value.",
         },
     )
 
@@ -323,6 +325,49 @@ class AppendAction(CommandAction):
         value = action.get("value")
         return isinstance(value, str) and "{args}" in value
 
+#class ClearAction(CommandAction):
+#    action_type = "clear"
+#    label = "Clear"
+#    description = "Remove all items from a list state variable."
+#    fields = (
+#        {
+#            "name": "variable",
+#            "label": "List variable",
+#            "control": "state-variable",
+#            "state_type": "list",
+#            "empty_text": "Add a list variable first",
+#            "title": "Choose a list state variable.",
+#        },
+#    )
+#
+#    @classmethod
+#    def validate(
+#        cls,
+#        action: dict[str, object],
+#        *,
+#        command_name: str,
+#        state_values: dict[str, object],
+#    ) -> dict[str, object]:
+#        cls._check_shape(action, command_name)
+#        variable = action.get("variable")
+#        if not isinstance(variable, str) or not STATE_NAME_PATTERN.fullmatch(variable):
+#            raise ValueError(f"Command !{command_name} has an invalid state variable name.")
+#        current = state_values.get(variable)
+#        if variable not in state_values:
+#            raise ValueError(f"Command !{command_name} references missing state variable '{variable}'.")
+#        if not isinstance(current, list):
+#            raise ValueError(f"Clear action on !{command_name} requires a list state variable.")
+#        return {"type": cls.action_type, "variable": variable}
+#
+#    @classmethod
+#    async def execute(cls, action: dict[str, object], context: ActionContext) -> None:
+#        variable = action["variable"]
+#        current = context.state.get(variable)
+#        if not isinstance(variable, str) or not isinstance(current, list):
+#            raise ValueError("Clear actions require a list state variable.")
+#        current.clear()
+#        context.state_changed = True
+
 
 class HttpPostAction(CommandAction):
     action_type = "http_post"
@@ -417,6 +462,7 @@ class HttpPostAction(CommandAction):
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.post(
                     url,
+                    headers={"Content-Type": "application/json"},
                     json=payload,
                     allow_redirects=False,
                 ) as response:

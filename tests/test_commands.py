@@ -23,8 +23,16 @@ class CommandConfigTests(unittest.TestCase):
             _validate_template=Bot._validate_template,
         )
 
-    def validate(self, config: dict[str, object]) -> dict[str, object]:
-        return Bot._validate_command_configs(self.bot, [config], {})[0]
+    def validate(
+        self,
+        config: dict[str, object],
+        state_values: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        return Bot._validate_command_configs(
+            self.bot,
+            [config],
+            state_values if state_values is not None else {},
+        )[0]
 
     def test_disabled_setting_is_preserved(self) -> None:
         config = self.validate(
@@ -49,6 +57,42 @@ class CommandConfigTests(unittest.TestCase):
         )
 
         self.assertEqual(config["actions"], [{"type": "reply", "response": "Hello {user}"}])
+
+    def test_reply_action_can_reference_a_list_state_variable(self) -> None:
+        action = {"type": "reply", "response": "Notes: {state.notes}"}
+        config = self.validate(
+            {
+                "name": "sample",
+                "permission": "everyone",
+                "actions": [action],
+                "enabled": True,
+            },
+            {"notes": ["first", "second"]},
+        )
+
+        self.assertEqual(config["actions"], [action])
+
+    def test_reply_action_still_rejects_object_state_variables(self) -> None:
+        with self.assertRaisesRegex(ValueError, "scalar or list state variables"):
+            self.validate(
+                {
+                    "name": "sample",
+                    "permission": "everyone",
+                    "actions": [{"type": "reply", "response": "{state.profile}"}],
+                    "enabled": True,
+                },
+                {"profile": {"name": "viewer"}},
+            )
+
+    def test_response_joins_list_state_values_with_commas(self) -> None:
+        response = Bot._render_response(
+            "Notes: {state.notes}",
+            {"notes": ["first", "second"]},
+            user="viewer",
+            args="",
+        )
+
+        self.assertEqual(response, "Notes: first, second")
 
     def test_send_action_uses_shared_chat_message_schema(self) -> None:
         config = self.validate(
@@ -136,11 +180,39 @@ class CommandConfigTests(unittest.TestCase):
 
         self.assertEqual(config["permission"], "vips")
 
+    def test_broadcaster_permission_is_supported(self) -> None:
+        config = self.validate(
+            {"name": "sample", "permission": "broadcaster", "actions": [], "enabled": True}
+        )
+
+        self.assertEqual(config["permission"], "broadcaster")
+
+    def test_unsupported_permission_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "unsupported permission setting"):
+            self.validate(
+                {"name": "sample", "permission": "unknown", "actions": [], "enabled": True}
+            )
+
     def test_enabled_setting_must_be_boolean(self) -> None:
         with self.assertRaisesRegex(ValueError, "enabled setting must be a boolean"):
             self.validate(
                 {"name": "sample", "permission": "everyone", "actions": [], "enabled": 0}
             )
+
+
+class PermissionApiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_permissions_endpoint_returns_editor_options(self) -> None:
+        response = await Bot.get_permissions(SimpleNamespace(), SimpleNamespace())
+
+        permissions = json.loads(response.text)
+        self.assertEqual(
+            [permission["value"] for permission in permissions],
+            ["everyone", "broadcaster", "moderators", "vips"],
+        )
+        self.assertEqual(
+            [permission["label"] for permission in permissions],
+            ["Everyone", "Broadcaster", "Moderators", "VIPs or moderators"],
+        )
 
 
 class CommandPermissionTests(unittest.IsolatedAsyncioTestCase):
@@ -161,11 +233,23 @@ class CommandPermissionTests(unittest.IsolatedAsyncioTestCase):
             _render_response=Bot._render_response,
         )
 
-    def make_context(self, *, vip: bool, moderator: bool) -> SimpleNamespace:
+    def make_context(
+        self,
+        *,
+        vip: bool,
+        moderator: bool,
+        broadcaster: bool = False,
+        owner: bool = False,
+    ) -> SimpleNamespace:
         return SimpleNamespace(
-            chatter=SimpleNamespace(vip=vip, moderator=moderator, id="viewer", name="Viewer"),
+            chatter=SimpleNamespace(
+                vip=vip,
+                moderator=moderator,
+                id="broadcaster" if broadcaster else "viewer",
+                name="Viewer",
+            ),
             broadcaster=SimpleNamespace(id="broadcaster"),
-            is_owner=lambda: False,
+            is_owner=lambda: owner,
             reply=AsyncMock(),
             send=AsyncMock(),
         )
@@ -200,6 +284,34 @@ class CommandPermissionTests(unittest.IsolatedAsyncioTestCase):
         bot.state.apply_actions.assert_awaited_once_with(
             [{"type": "reply", "response": "Hello"}], user="Viewer", args=""
         )
+
+    async def test_broadcaster_permission_allows_channel_broadcaster(self) -> None:
+        bot = self.make_bot()
+        bot.command_config_by_name["sample"]["permission"] = "broadcaster"
+        context = self.make_context(vip=False, moderator=False, broadcaster=True)
+
+        await Bot.invoke_command(bot, "sample", context, "")
+
+        context.reply.assert_awaited_once_with("Hello")
+
+    async def test_broadcaster_permission_rejects_moderators(self) -> None:
+        bot = self.make_bot()
+        bot.command_config_by_name["sample"]["permission"] = "broadcaster"
+        context = self.make_context(vip=False, moderator=True)
+
+        await Bot.invoke_command(bot, "sample", context, "")
+
+        context.reply.assert_awaited_once_with("Only the broadcaster can use this command.")
+        bot.state.apply_actions.assert_not_awaited()
+
+    async def test_broadcaster_permission_keeps_bot_owner_override(self) -> None:
+        bot = self.make_bot()
+        bot.command_config_by_name["sample"]["permission"] = "broadcaster"
+        context = self.make_context(vip=False, moderator=False, owner=True)
+
+        await Bot.invoke_command(bot, "sample", context, "")
+
+        context.reply.assert_awaited_once_with("Hello")
 
     async def test_command_without_reply_action_does_not_send_a_message(self) -> None:
         bot = self.make_bot()

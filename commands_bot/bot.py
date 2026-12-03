@@ -31,6 +31,37 @@ class CommandConfig(TypedDict):
     enabled: bool
 
 
+class PermissionDefinition(TypedDict):
+    value: str
+    label: str
+    description: str
+
+
+COMMAND_PERMISSIONS: tuple[PermissionDefinition, ...] = (
+    {
+        "value": "everyone",
+        "label": "Everyone",
+        "description": "Anyone can use this command.",
+    },
+    {
+        "value": "broadcaster",
+        "label": "Broadcaster",
+        "description": "Only the channel broadcaster and bot owner can use this command.",
+    },
+    {
+        "value": "moderators",
+        "label": "Moderators",
+        "description": "Channel moderators, broadcaster, and bot owner can use this command.",
+    },
+    {
+        "value": "vips",
+        "label": "VIPs or moderators",
+        "description": "Channel VIPs, moderators, broadcaster, and bot owner can use this command.",
+    },
+)
+PERMISSION_VALUES = frozenset(permission["value"] for permission in COMMAND_PERMISSIONS)
+
+
 DEFAULT_COMMANDS: list[CommandConfig] = [
     {
         "name": "hi",
@@ -116,6 +147,7 @@ class Bot(commands.AutoBot):
         adapter.router.add_get("/api/commands", self.get_commands)
         adapter.router.add_put("/api/commands", self.save_commands)
         adapter.router.add_get("/api/action-types", self.get_action_types)
+        adapter.router.add_get("/api/permissions", self.get_permissions)
         adapter.router.add_get("/api/state", self.get_state)
         adapter.router.add_put("/api/state", self.save_state)
         adapter.router.add_static("/static/", path=STATIC_DIRECTORY)
@@ -156,7 +188,7 @@ class Bot(commands.AutoBot):
                 raise ValueError(f"Command !{name} is listed more than once.")
             if name in self._reserved_command_names:
                 raise ValueError(f"Command !{name} is reserved for a built-in command.")
-            if not isinstance(permission, str) or permission not in {"everyone", "moderators", "vips"}:
+            if not isinstance(permission, str) or permission not in PERMISSION_VALUES:
                 raise ValueError(f"Command !{name} has an unsupported permission setting.")
             if not isinstance(enabled, bool):
                 raise ValueError(f"Command !{name} enabled setting must be a boolean.")
@@ -234,7 +266,12 @@ class Bot(commands.AutoBot):
         args: str,
     ) -> str:
         def replace_state_reference(match: re.Match[str]) -> str:
-            value = str(state_values[match.group(1)])
+            state_value = state_values[match.group(1)]
+            value = (
+                ", ".join(str(item) for item in state_value)
+                if isinstance(state_value, list)
+                else str(state_value)
+            )
             return value.replace("{", "{{").replace("}", "}}")
 
         template = STATE_REFERENCE_PATTERN.sub(replace_state_reference, template)
@@ -246,9 +283,13 @@ class Bot(commands.AutoBot):
             config = self.command_config_by_name[name]
             if not config["enabled"]:
                 return
-            is_moderator = ctx.chatter.moderator or ctx.chatter.id == ctx.broadcaster.id or ctx.is_owner()
+            is_broadcaster = ctx.chatter.id == ctx.broadcaster.id
+            is_owner = ctx.is_owner()
+            is_moderator = ctx.chatter.moderator or is_broadcaster or is_owner
             is_vip = ctx.chatter.vip
-            if config["permission"] == "moderators" and not is_moderator:
+            if config["permission"] == "broadcaster" and not (is_broadcaster or is_owner):
+                responses.append(("Only the broadcaster can use this command.", True))
+            elif config["permission"] == "moderators" and not is_moderator:
                 responses.append(("Only channel moderators can use this command.", True))
             elif config["permission"] == "vips" and not (is_vip or is_moderator):
                 responses.append(("Only channel VIPs or moderators can use this command.", True))
@@ -265,10 +306,9 @@ class Bot(commands.AutoBot):
                         args=args,
                     )
                 except OSError:
-                    responses.append(("I couldn't save that command's state change. Please try again.", True))
+                    LOGGER.exception("Failed to save state after executing !%s", name)
                 except ActionExecutionError as error:
                     LOGGER.warning("API action failed for !%s: %s", name, error)
-                    responses.append(("I couldn't complete that API action. Please try again.", True))
                 else:
                     user = ctx.chatter.name or ""
                     responses.extend(
@@ -298,6 +338,11 @@ class Bot(commands.AutoBot):
     async def get_action_types(self, request: aiohttp_web.Request) -> aiohttp_web.Response:
         return aiohttp_web.json_response(
             [action_class.editor_schema() for action_class in ACTION_REGISTRY.values()]
+        )
+
+    async def get_permissions(self, request: aiohttp_web.Request) -> aiohttp_web.Response:
+        return aiohttp_web.json_response(
+            [dict(permission) for permission in COMMAND_PERMISSIONS]
         )
 
     async def get_state(self, request: aiohttp_web.Request) -> aiohttp_web.Response:
