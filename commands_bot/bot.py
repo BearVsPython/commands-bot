@@ -44,9 +44,9 @@ COMMAND_PERMISSIONS: tuple[PermissionDefinition, ...] = (
         "description": "Anyone can use this command.",
     },
     {
-        "value": "broadcaster",
-        "label": "Broadcaster",
-        "description": "Only the channel broadcaster and bot owner can use this command.",
+        "value": "vips",
+        "label": "VIPs or moderators",
+        "description": "Channel VIPs, moderators, broadcaster, and bot owner can use this command.",
     },
     {
         "value": "moderators",
@@ -54,9 +54,9 @@ COMMAND_PERMISSIONS: tuple[PermissionDefinition, ...] = (
         "description": "Channel moderators, broadcaster, and bot owner can use this command.",
     },
     {
-        "value": "vips",
-        "label": "VIPs or moderators",
-        "description": "Channel VIPs, moderators, broadcaster, and bot owner can use this command.",
+        "value": "broadcaster",
+        "label": "Broadcaster",
+        "description": "Only the channel broadcaster and bot owner can use this command.",
     },
 )
 PERMISSION_VALUES = frozenset(permission["value"] for permission in COMMAND_PERMISSIONS)
