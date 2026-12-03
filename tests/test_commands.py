@@ -12,7 +12,7 @@ os.environ.setdefault("TWITCH_CLIENT_SECRET", "test-secret")
 os.environ.setdefault("TWITCH_BOT_ID", "test-bot")
 os.environ.setdefault("TWITCH_OWNER_ID", "test-owner")
 
-from commands_bot.actions import ActionOutput
+from commands_bot.actions import ActionExecutionError, ActionOutput
 from commands_bot.bot import Bot
 
 
@@ -61,6 +61,46 @@ class CommandConfigTests(unittest.TestCase):
         )
 
         self.assertEqual(config["actions"], [{"type": "send", "response": "Hello {user}"}])
+
+    def test_http_post_action_accepts_configured_url_and_json(self) -> None:
+        action = {
+            "type": "http_post",
+            "url": "https://tetris.example.test/action",
+            "body": '{"key":"{args}"}',
+        }
+
+        config = self.validate(
+            {
+                "name": "sample",
+                "permission": "everyone",
+                "actions": [action],
+                "enabled": True,
+            }
+        )
+
+        self.assertEqual(config["actions"], [action])
+
+    def test_http_post_action_rejects_non_http_urls(self) -> None:
+        with self.assertRaisesRegex(ValueError, "requires an HTTP or HTTPS URL"):
+            self.validate(
+                {
+                    "name": "sample",
+                    "permission": "everyone",
+                    "actions": [{"type": "http_post", "url": "ftp://example.test", "body": "{}"}],
+                    "enabled": True,
+                }
+            )
+
+    def test_http_post_action_rejects_invalid_json(self) -> None:
+        with self.assertRaisesRegex(ValueError, "needs a valid JSON body"):
+            self.validate(
+                {
+                    "name": "sample",
+                    "permission": "everyone",
+                    "actions": [{"type": "http_post", "url": "", "body": "{invalid"}],
+                    "enabled": True,
+                }
+            )
 
     def test_legacy_response_field_is_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "unsupported fields: response"):
@@ -197,6 +237,22 @@ class CommandPermissionTests(unittest.IsolatedAsyncioTestCase):
 
         context.reply.assert_awaited_once_with("Usage: !sample <text>")
         bot.state.apply_actions.assert_not_awaited()
+
+    async def test_http_action_failure_is_reported_without_exposing_response_details(self) -> None:
+        bot = self.make_bot()
+        bot.command_config_by_name["sample"]["actions"] = [
+            {"type": "http_post", "url": "http://localhost/action", "body": "{}"}
+        ]
+        bot.state.apply_actions = AsyncMock(
+            side_effect=ActionExecutionError("HTTP POST request returned status 500.")
+        )
+        context = self.make_context(vip=True, moderator=False)
+
+        await Bot.invoke_command(bot, "sample", context, "")
+
+        context.reply.assert_awaited_once_with(
+            "I couldn't complete that API action. Please try again."
+        )
 
 
 if __name__ == "__main__":

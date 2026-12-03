@@ -1,11 +1,15 @@
+import asyncio
 from abc import ABC, abstractmethod
 from copy import deepcopy
 from dataclasses import dataclass
+import json
 import math
 import re
 import string
 from typing import ClassVar, Literal
+from urllib.parse import urlsplit
 
+import aiohttp
 
 STATE_NAME_PATTERN = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,49}$")
 STATE_REFERENCE_PATTERN = re.compile(r"\{state\.([a-zA-Z_][a-zA-Z0-9_]*)\}")
@@ -36,6 +40,10 @@ def validate_template(template: str, *, allowed_fields: set[str]) -> None:
         raise ValueError(f"Template may only use {', '.join(sorted(allowed_fields))}.")
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
 @dataclass(frozen=True)
 class ActionOutput:
     template: str
@@ -50,6 +58,10 @@ class ActionContext:
     args: str
     outputs: list[ActionOutput]
     state_changed: bool = False
+
+
+class ActionExecutionError(RuntimeError):
+    pass
 
 
 class CommandAction(ABC):
@@ -101,7 +113,7 @@ class CommandAction(ABC):
 
     @classmethod
     @abstractmethod
-    def execute(cls, action: dict[str, object], context: ActionContext) -> None:
+    async def execute(cls, action: dict[str, object], context: ActionContext) -> None:
         raise NotImplementedError
 
     @classmethod
@@ -141,7 +153,7 @@ class ChatMessageAction(CommandAction):
         return {"type": cls.action_type, "response": response}
 
     @classmethod
-    def execute(cls, action: dict[str, object], context: ActionContext) -> None:
+    async def execute(cls, action: dict[str, object], context: ActionContext) -> None:
         response = action["response"]
         if not isinstance(response, str):
             raise ValueError(f"{cls.label} actions require a message template.")
@@ -231,7 +243,7 @@ class IncrementAction(CommandAction):
         return {"type": cls.action_type, "variable": variable, "amount": amount}
 
     @classmethod
-    def execute(cls, action: dict[str, object], context: ActionContext) -> None:
+    async def execute(cls, action: dict[str, object], context: ActionContext) -> None:
         variable = action["variable"]
         amount = action["amount"]
         current = context.state.get(variable)
@@ -251,7 +263,7 @@ class IncrementAction(CommandAction):
 
 class AppendAction(CommandAction):
     action_type = "append"
-    label = "Append to list"
+    label = "Append"
     description = "Add text to a list state variable."
     fields = (
         {
@@ -297,7 +309,7 @@ class AppendAction(CommandAction):
         return {"type": cls.action_type, "variable": variable, "value": value}
 
     @classmethod
-    def execute(cls, action: dict[str, object], context: ActionContext) -> None:
+    async def execute(cls, action: dict[str, object], context: ActionContext) -> None:
         variable = action["variable"]
         value = action["value"]
         current = context.state.get(variable)
@@ -310,5 +322,176 @@ class AppendAction(CommandAction):
     def requires_arguments(cls, action: dict[str, object]) -> bool:
         value = action.get("value")
         return isinstance(value, str) and "{args}" in value
+
+
+class HttpPostAction(CommandAction):
+    action_type = "http_post"
+    label = "HTTP POST"
+    description = "Send a JSON POST request to a configured API endpoint."
+    fields = (
+        {
+            "name": "url",
+            "label": "API URL",
+            "control": "text",
+            "default": "",
+            "max_length": 2048,
+            "placeholder": "http://localhost:8080/action",
+            "title": "Use an HTTP or HTTPS API URL. Redirects are not followed.",
+        },
+        {
+            "name": "body",
+            "label": "JSON body",
+            "control": "textarea",
+            "default": "{}",
+            "max_length": 2000,
+            "title": "Enter a JSON value. String values may include {user} and {args}.",
+        },
+    )
+
+    @classmethod
+    def validate(
+        cls,
+        action: dict[str, object],
+        *,
+        command_name: str,
+        state_values: dict[str, object],
+    ) -> dict[str, object]:
+        del state_values
+        cls._check_shape(action, command_name)
+        url = action.get("url")
+        if not isinstance(url, str) or len(url) > 2048:
+            raise ValueError(f"HTTP POST action on !{command_name} needs a URL of at most 2048 characters.")
+        if url:
+            if url != url.strip() or any(character.isspace() for character in url):
+                raise ValueError(f"HTTP POST action on !{command_name} has an invalid URL.")
+            try:
+                parsed_url = urlsplit(url)
+                parsed_url.port
+            except ValueError as error:
+                raise ValueError(f"HTTP POST action on !{command_name} has an invalid URL.") from error
+            if (
+                parsed_url.scheme not in {"http", "https"}
+                or not parsed_url.hostname
+                or parsed_url.username is not None
+                or parsed_url.password is not None
+                or parsed_url.fragment
+            ):
+                raise ValueError(f"HTTP POST action on !{command_name} requires an HTTP or HTTPS URL.")
+
+        body = action.get("body", "{}")
+        if not isinstance(body, str) or len(body) > 2000:
+            raise ValueError(f"HTTP POST action on !{command_name} needs a JSON body of at most 2000 characters.")
+        try:
+            json.loads(
+                body,
+                parse_constant=_reject_json_constant,
+            )
+        except (json.JSONDecodeError, ValueError) as error:
+            raise ValueError(f"HTTP POST action on !{command_name} needs a valid JSON body.") from error
+        return {"type": cls.action_type, "url": url, "body": body}
+
+    @classmethod
+    def _render_json_value(cls, value: object, *, user: str, args: str) -> object:
+        if isinstance(value, str):
+            return value.replace("{user}", user).replace("{args}", args)
+        if isinstance(value, list):
+            return [cls._render_json_value(item, user=user, args=args) for item in value]
+        if isinstance(value, dict):
+            return {
+                key: cls._render_json_value(item, user=user, args=args)
+                for key, item in value.items()
+            }
+        return value
+
+    @classmethod
+    async def execute(cls, action: dict[str, object], context: ActionContext) -> None:
+        url = action.get("url")
+        body = action.get("body")
+        if not isinstance(url, str) or not url or not isinstance(body, str):
+            raise ActionExecutionError("HTTP POST action needs a configured URL and JSON body.")
+        payload = json.loads(body)
+        payload = cls._render_json_value(payload, user=context.user, args=context.args)
+
+        timeout = aiohttp.ClientTimeout(total=5)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(
+                    url,
+                    json=payload,
+                    allow_redirects=False,
+                ) as response:
+                    if not 200 <= response.status < 300:
+                        raise ActionExecutionError(
+                            f"HTTP POST request returned status {response.status}."
+                        )
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+            raise ActionExecutionError("HTTP POST request failed.") from error
+
+class HttpGetAction(CommandAction):
+    action_type = "http_get"
+    label = "HTTP GET"
+    description = "Send a GET request to a configured API endpoint."
+    fields = (
+        {
+            "name": "url",
+            "label": "API URL",
+            "control": "text",
+            "default": "",
+            "max_length": 2048,
+            "placeholder": "http://localhost:8080/action",
+            "title": "Use an HTTP or HTTPS API URL. Redirects are not followed.",
+        },
+    )
+
+    @classmethod
+    def validate(
+        cls,
+        action: dict[str, object],
+        *,
+        command_name: str,
+        state_values: dict[str, object],
+    ) -> dict[str, object]:
+        del state_values
+        cls._check_shape(action, command_name)
+        url = action.get("url")
+        if not isinstance(url, str) or len(url) > 2048:
+            raise ValueError(f"HTTP GET action on !{command_name} needs a URL of at most 2048 characters.")
+        if url:
+            if url != url.strip() or any(character.isspace() for character in url):
+                raise ValueError(f"HTTP GET action on !{command_name} has an invalid URL.")
+            try:
+                parsed_url = urlsplit(url)
+                parsed_url.port
+            except ValueError as error:
+                raise ValueError(f"HTTP GET action on !{command_name} has an invalid URL.") from error
+            if (
+                parsed_url.scheme not in {"http", "https"}
+                or not parsed_url.hostname
+                or parsed_url.username is not None
+                or parsed_url.password is not None
+                or parsed_url.fragment
+            ):
+                raise ValueError(f"HTTP GET action on !{command_name} requires an HTTP or HTTPS URL.")
+        return {"type": cls.action_type, "url": url}
+
+    @classmethod
+    async def execute(cls, action: dict[str, object], context: ActionContext) -> None:
+        url = action.get("url")
+        if not isinstance(url, str) or not url:
+            raise ActionExecutionError("HTTP GET action needs a configured URL.")
+
+        timeout = aiohttp.ClientTimeout(total=5)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(
+                    url,
+                    allow_redirects=False,
+                ) as response:
+                    if not 200 <= response.status < 300:
+                        raise ActionExecutionError(
+                            f"HTTP GET request returned status {response.status}."
+                        )
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+            raise ActionExecutionError("HTTP GET request failed.") from error
 
 ACTION_REGISTRY = CommandAction.registry

@@ -110,7 +110,7 @@ class PersistentState:
                 action_class = ACTION_REGISTRY.get(action_type) if isinstance(action_type, str) else None
                 if action_class is None:
                     raise ValueError(f"Unsupported command action: {action_type!r}.")
-                action_class.execute(action, context)
+                await action_class.execute(action, context)
 
             if context.state_changed:
                 write_json_atomically(self.path, updated)

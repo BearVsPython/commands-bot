@@ -34,7 +34,7 @@
         <button id="add-command" type="button">Add command</button>
       </div>
     </div>
-    <p>Commands run actions in order. Reply actions send a reply; Send actions send a regular chat message. Commands without a message action stay silent. Message actions can use <code>{user}</code>, <code>{args}</code>, and scalar state values such as <code>{state.notes}</code>; Append to list can use <code>{args}</code> or <code>{user}</code>. Command edits save automatically; additions, removals, and enable changes save immediately. Disabled commands stay saved but do not run in chat.</p>
+    <p>Commands run actions in order. Reply actions send a reply; Send actions send a regular chat message; HTTP POST sends JSON to a configured API. Message actions can use <code>{user}</code>, <code>{args}</code>, and scalar state values such as <code>{state.notes}</code>; Append to list can use <code>{args}</code> or <code>{user}</code>. Command edits save automatically; additions, removals, and enable changes save immediately. Disabled commands stay saved but do not run in chat.</p>
     <div id="commands" class="command-list"></div>
   </section>
 

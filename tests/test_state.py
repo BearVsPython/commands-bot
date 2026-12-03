@@ -4,6 +4,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
 os.environ.setdefault("TWITCH_CLIENT_ID", "test-client")
 os.environ.setdefault("TWITCH_CLIENT_SECRET", "test-secret")
 os.environ.setdefault("TWITCH_BOT_ID", "test-bot")
@@ -93,6 +96,35 @@ class PersistentStateTests(unittest.IsolatedAsyncioTestCase):
             outputs,
             [ActionOutput("Hello {user}", {"missed_shots": 0, "notes": []}, "send")],
         )
+
+    async def test_http_post_action_sends_formatted_json(self) -> None:
+        received_payload: dict[str, object] = {}
+
+        async def receive_action(request: web.Request) -> web.Response:
+            received_payload.update(await request.json())
+            return web.json_response({"received": True})
+
+        app = web.Application()
+        app.router.add_post("/", receive_action)
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            state = PersistentState(self.state_path)
+            await state.apply_actions(
+                [
+                    {
+                        "type": "http_post",
+                        "url": str(server.make_url("/")),
+                        "body": '{"key":"{args}","user":"{user}"}',
+                    }
+                ],
+                user="viewer",
+                args="left",
+            )
+        finally:
+            await server.close()
+
+        self.assertEqual(received_payload, {"key": "left", "user": "viewer"})
 
 
 if __name__ == "__main__":

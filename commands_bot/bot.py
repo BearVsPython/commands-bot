@@ -10,7 +10,12 @@ import twitchio
 from twitchio import eventsub, web
 from twitchio.ext import commands
 
-from .actions import ACTION_REGISTRY, STATE_REFERENCE_PATTERN, validate_template
+from .actions import (
+    ACTION_REGISTRY,
+    STATE_REFERENCE_PATTERN,
+    ActionExecutionError,
+    validate_template,
+)
 from .components import MyComponent
 from .paths import COMMANDS_FILE, COMMANDS_PAGE, STATE_FILE, STATIC_DIRECTORY
 from .settings import BOT_ID, CLIENT_ID, CLIENT_SECRET, LOGGER, OWNER_ID
@@ -261,6 +266,9 @@ class Bot(commands.AutoBot):
                     )
                 except OSError:
                     responses.append(("I couldn't save that command's state change. Please try again.", True))
+                except ActionExecutionError as error:
+                    LOGGER.warning("API action failed for !%s: %s", name, error)
+                    responses.append(("I couldn't complete that API action. Please try again.", True))
                 else:
                     user = ctx.chatter.name or ""
                     responses.extend(
