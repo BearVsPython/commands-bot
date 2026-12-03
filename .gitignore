@@ -4,4 +4,5 @@ venv/*
 .tio.tokens.json
 tokens.*
 names.txt
-commands.json
+commands.json*
+state.json

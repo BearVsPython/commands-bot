@@ -1,17 +1,26 @@
 import asyncio
+from copy import deepcopy
 import json
 import logging
 import os
 import random
 import re
-import string
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 import asqlite
 from aiohttp import web as aiohttp_web
 
+from actions import (
+    ACTION_REGISTRY,
+    STATE_NAME_PATTERN,
+    STATE_REFERENCE_PATTERN,
+    ActionContext,
+    ActionOutput,
+    is_finite_number as _is_finite_number,
+    validate_template,
+)
 import twitchio
 from dotenv import load_dotenv
 from twitchio import eventsub
@@ -25,8 +34,163 @@ load_dotenv()
 
 LOGGER = logging.getLogger("Bot")
 COMMANDS_FILE = Path(__file__).with_name("commands.json")
+STATE_FILE = Path(__file__).with_name("state.json")
 COMMAND_NAME_PATTERN = re.compile(r"^[a-z0-9_]{1,25}$")
-COMMAND_FIELDS = {"user", "args"}
+
+
+class CommandConfig(TypedDict):
+    name: str
+    permission: str
+    actions: list[dict[str, object]]
+    enabled: bool
+
+
+DEFAULT_STATE: dict[str, object] = {"missed_shots": 0, "notes": []}
+DEFAULT_COMMANDS: list[CommandConfig] = [
+    {
+        "name": "hi",
+        "permission": "everyone",
+        "actions": [{"type": "reply", "response": "Hi {user}!"}],
+        "enabled": True,
+    },
+    {
+        "name": "adhd",
+        "permission": "everyone",
+        "actions": [{"type": "reply", "response": "I forgot..."}],
+        "enabled": True,
+    },
+    {
+        "name": "lurk",
+        "permission": "everyone",
+        "actions": [{"type": "reply", "response": "{user} is lurking..."}],
+        "enabled": True,
+    },
+    {
+        "name": "note",
+        "permission": "moderators",
+        "actions": [
+            {"type": "append", "variable": "notes", "value": "{args}"},
+            {"type": "reply", "response": "Note added to the list."},
+        ],
+        "enabled": True,
+    },
+    {
+        "name": "notes",
+        "permission": "moderators",
+        "actions": [
+            {"type": "reply", "response": "Notes: {state.notes}"},
+        ],
+        "enabled": True,
+    },
+    {
+        "name": "so",
+        "permission": "moderators",
+        "actions": [
+            {"type": "reply", "response": "Shoutout to {args}! Check them out at https://twitch.tv/{args}"},
+        ],
+        "enabled": False,
+    }
+]
+
+
+def _is_json_value(value: object) -> bool:
+    if value is None or isinstance(value, (str, bool, int)):
+        return True
+    if isinstance(value, float):
+        return _is_finite_number(value)
+    if isinstance(value, list):
+        return all(_is_json_value(item) for item in value)
+    if isinstance(value, dict):
+        return all(isinstance(key, str) and _is_json_value(item) for key, item in value.items())
+    return False
+
+
+def _validate_state_values(data: object) -> dict[str, object]:
+    if not isinstance(data, dict):
+        raise ValueError("State must be an object.")
+    if not all(
+        isinstance(name, str)
+        and STATE_NAME_PATTERN.fullmatch(name)
+        and _is_json_value(value)
+        for name, value in data.items()
+    ):
+        raise ValueError("State variable names and values must be valid JSON.")
+    return deepcopy(data)
+
+
+def _write_json_atomically(path: Path, data: object) -> None:
+    temporary_path: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            json.dump(data, temporary_file, ensure_ascii=False, indent=2, allow_nan=False)
+            temporary_file.write("\n")
+        temporary_path.replace(path)
+    except (OSError, ValueError):
+        LOGGER.exception("Failed to save JSON data to %s", path)
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                LOGGER.exception("Failed to remove temporary JSON file %s", temporary_path)
+        raise
+
+
+class PersistentState:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._lock = asyncio.Lock()
+        self._data = self._load()
+
+    @property
+    def values(self) -> dict[str, object]:
+        return deepcopy(self._data)
+
+    def _load(self) -> dict[str, object]:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return deepcopy(DEFAULT_STATE)
+        except (OSError, ValueError) as error:
+            raise RuntimeError(f"Could not load bot state from {self.path}: {error}") from error
+
+        try:
+            return _validate_state_values(data)
+        except ValueError as error:
+            raise RuntimeError(f"Bot state in {self.path} is invalid: {error}") from error
+
+    async def replace(self, values: object) -> None:
+        updated = _validate_state_values(values)
+        async with self._lock:
+            _write_json_atomically(self.path, updated)
+            self._data = updated
+
+    async def apply_actions(
+        self,
+        actions: list[dict[str, object]],
+        *,
+        user: str,
+        args: str,
+    ) -> tuple[dict[str, object], list[ActionOutput]]:
+        async with self._lock:
+            updated = deepcopy(self._data)
+            context = ActionContext(state=updated, user=user, args=args, outputs=[])
+            for action in actions:
+                action_type = action.get("type")
+                action_class = ACTION_REGISTRY.get(action_type) if isinstance(action_type, str) else None
+                if action_class is None:
+                    raise ValueError(f"Unsupported command action: {action_type!r}.")
+                action_class.execute(action, context)
+
+            if context.state_changed:
+                _write_json_atomically(self.path, updated)
+            self._data = updated
+            return deepcopy(updated), context.outputs
 
 def setting(name: str) -> str:
     value = os.getenv(name)
@@ -43,10 +207,12 @@ OWNER_ID = setting("TWITCH_OWNER_ID")
 class Bot(commands.AutoBot):
     def __init__(self, *, token_database: asqlite.Pool, subs: list[eventsub.SubscriptionPayload]) -> None:
         self.token_database = token_database
-        self.command_replies: dict[str, str] = {}
+        self.command_configs: list[CommandConfig] = []
+        self.command_config_by_name: dict[str, CommandConfig] = {}
         self.dynamic_command_names: set[str] = set()
         self._reserved_command_names: set[str] = set()
-        self.command_save_lock = asyncio.Lock()
+        self.config_lock = asyncio.Lock()
+        self.state = PersistentState(STATE_FILE)
 
         super().__init__(
             client_id=CLIENT_ID,
@@ -62,7 +228,11 @@ class Bot(commands.AutoBot):
     async def setup_hook(self) -> None:
         await self.add_component(MyComponent(self))
         self._reserved_command_names = set(self.commands)
-        self.command_replies = self._read_command_replies()
+        self.command_configs = self._read_command_configs()
+        self.command_config_by_name = {
+            config["name"]: config
+            for config in self.command_configs
+        }
         self._register_dynamic_commands()
 
         adapter = self._adapter
@@ -71,53 +241,96 @@ class Bot(commands.AutoBot):
         adapter.router.add_get("/", self.commands_page)
         adapter.router.add_get("/api/commands", self.get_commands)
         adapter.router.add_put("/api/commands", self.save_commands)
+        adapter.router.add_get("/api/action-types", self.get_action_types)
+        adapter.router.add_get("/api/state", self.get_state)
+        adapter.router.add_put("/api/state", self.save_state)
 
     @staticmethod
-    def _validate_command_replies(data: object) -> dict[str, str]:
-        if not isinstance(data, list):
-            raise ValueError("Commands must be provided as a list.")
+    def _validate_template(template: str, *, allowed_fields: set[str]) -> None:
+        validate_template(template, allowed_fields=allowed_fields)
 
-        commands_by_name: dict[str, str] = {}
+    def _validate_command_configs(
+        self,
+        data: object,
+        state_values: dict[str, object],
+    ) -> list[CommandConfig]:
+        if not isinstance(data, list):
+            raise ValueError("Commands must be a list.")
+
+        configs: list[CommandConfig] = []
+        command_names: set[str] = set()
         for item in data:
             if not isinstance(item, dict):
-                raise ValueError("Each command must have a name and response.")
+                raise ValueError("Each command must be an object.")
+            required_fields = {"name", "permission", "actions", "enabled"}
+            missing_fields = required_fields - set(item)
+            if missing_fields:
+                raise ValueError(f"Command object is missing fields: {', '.join(sorted(missing_fields))}.")
+            unsupported_fields = set(item) - required_fields
             name = item.get("name")
-            response = item.get("response")
+            permission = item["permission"]
+            raw_actions = item["actions"]
+            enabled = item["enabled"]
             if not isinstance(name, str) or not COMMAND_NAME_PATTERN.fullmatch(name):
                 raise ValueError("Command names must be 1-25 lowercase letters, numbers, or underscores.")
-            if not isinstance(response, str) or not response.strip() or len(response) > 450:
-                raise ValueError(f"Command !{name} needs a response of 1-450 characters.")
-            if name in commands_by_name:
+            if unsupported_fields:
+                raise ValueError(
+                    f"Command !{name} has unsupported fields: {', '.join(sorted(unsupported_fields))}."
+                )
+            if name in command_names:
                 raise ValueError(f"Command !{name} is listed more than once.")
+            if name in self._reserved_command_names:
+                raise ValueError(f"Command !{name} is reserved for a built-in command.")
+            if not isinstance(permission, str) or permission not in {"everyone", "moderators", "vips"}:
+                raise ValueError(f"Command !{name} has an unsupported permission setting.")
+            if not isinstance(enabled, bool):
+                raise ValueError(f"Command !{name} enabled setting must be a boolean.")
+            if not isinstance(raw_actions, list):
+                raise ValueError(f"Command !{name} actions must be a list.")
 
-            try:
-                fields: set[str] = set()
-                for _, field_name, format_spec, conversion in string.Formatter().parse(response):
-                    if field_name is None:
-                        continue
-                    if format_spec or conversion:
-                        raise ValueError
-                    fields.add(field_name)
-            except ValueError as error:
-                raise ValueError(f"Command !{name} has invalid response formatting.") from error
-            if fields - COMMAND_FIELDS:
-                raise ValueError(f"Command !{name} may only use {{user}} and {{args}}.")
+            actions: list[dict[str, object]] = []
+            for action in raw_actions:
+                if not isinstance(action, dict):
+                    raise ValueError(f"Command !{name} has an invalid action.")
+                action_type = action.get("type")
+                action_class = ACTION_REGISTRY.get(action_type) if isinstance(action_type, str) else None
+                if action_class is None:
+                    raise ValueError(f"Command !{name} uses an unsupported action.")
+                actions.append(
+                    action_class.validate(
+                        action,
+                        command_name=name,
+                        state_values=state_values,
+                    )
+                )
 
-            commands_by_name[name] = response
-        return commands_by_name
+            command_names.add(name)
+            configs.append(
+                {
+                    "name": name,
+                    "permission": permission,
+                    "actions": actions,
+                    "enabled": enabled,
+                }
+            )
+        return configs
 
-    def _read_command_replies(self) -> dict[str, str]:
+    def _read_command_configs(self) -> list[CommandConfig]:
         try:
             data = json.loads(COMMANDS_FILE.read_text(encoding="utf-8"))
-            replies = self._validate_command_replies(data)
+        except FileNotFoundError:
+            data = {"version": 3, "commands": deepcopy(DEFAULT_COMMANDS)}
         except (OSError, json.JSONDecodeError, ValueError) as error:
-            raise RuntimeError(f"Could not load {COMMANDS_FILE}: {error}") from error
+            raise RuntimeError(f"Could not load commands from {COMMANDS_FILE}: {error}") from error
 
-        conflicts = replies.keys() & self._reserved_command_names
-        if conflicts:
-            names = ", ".join(f"!{name}" for name in sorted(conflicts))
-            raise RuntimeError(f"{COMMANDS_FILE} contains built-in command names: {names}")
-        return replies
+        if not isinstance(data, dict) or data.get("version") != 3:
+            raise RuntimeError(f"Could not load commands from {COMMANDS_FILE}: unsupported format.")
+        data = data.get("commands")
+
+        try:
+            return self._validate_command_configs(data, self.state.values)
+        except ValueError as error:
+            raise RuntimeError(f"Command configuration in {COMMANDS_FILE} is invalid: {error}") from error
 
     def _register_dynamic_commands(self) -> None:
         for name in self.dynamic_command_names:
@@ -126,74 +339,133 @@ class Bot(commands.AutoBot):
 
         def create_callback(command_name: str):
             async def reply(ctx: commands.Context, *, args: str = "") -> None:
-                text = self.command_replies[command_name].format(
-                    user=ctx.chatter.name,
-                    args=args.strip(),
-                )
-                await ctx.reply(text)
+                await self.invoke_command(command_name, ctx, args.strip())
 
             return reply
 
-        for name in self.command_replies:
+        for config in self.command_configs:
+            if not config["enabled"]:
+                continue
+            name = config["name"]
             self.add_command(commands.command(name=name)(create_callback(name)))
             self.dynamic_command_names.add(name)
+
+    @staticmethod
+    def _render_response(
+        template: str,
+        state_values: dict[str, object],
+        *,
+        user: str,
+        args: str,
+    ) -> str:
+        def replace_state_reference(match: re.Match[str]) -> str:
+            value = str(state_values[match.group(1)])
+            return value.replace("{", "{{").replace("}", "}}")
+
+        template = STATE_REFERENCE_PATTERN.sub(replace_state_reference, template)
+        return template.format(user=user, args=args)[:450]
+
+    async def invoke_command(self, name: str, ctx: commands.Context, args: str) -> None:
+        responses: list[tuple[str, bool]] = []
+        async with self.config_lock:
+            config = self.command_config_by_name[name]
+            if not config["enabled"]:
+                return
+            is_moderator = ctx.chatter.moderator or ctx.chatter.id == ctx.broadcaster.id or ctx.is_owner()
+            is_vip = ctx.chatter.vip
+            if config["permission"] == "moderators" and not is_moderator:
+                responses.append(("Only channel moderators can use this command.", True))
+            elif config["permission"] == "vips" and not (is_vip or is_moderator):
+                responses.append(("Only channel VIPs or moderators can use this command.", True))
+            elif any(
+                ACTION_REGISTRY[action["type"]].requires_arguments(action)
+                for action in config["actions"]
+            ) and not args:
+                responses.append((f"Usage: !{name} <text>", True))
+            else:
+                try:
+                    _, action_outputs = await self.state.apply_actions(
+                        config["actions"],
+                        user=ctx.chatter.name or "",
+                        args=args,
+                    )
+                except OSError:
+                    responses.append(("I couldn't save that command's state change. Please try again.", True))
+                else:
+                    user = ctx.chatter.name or ""
+                    responses.extend(
+                        (
+                            self._render_response(
+                                output.template,
+                                output.state_values,
+                                user=user,
+                                args=args,
+                            ),
+                            output.destination == "reply",
+                        )
+                        for output in action_outputs
+                    )
+        for response, is_reply in responses:
+            if is_reply:
+                await ctx.reply(response)
+            else:
+                await ctx.send(response)
 
     async def commands_page(self, request: aiohttp_web.Request) -> aiohttp_web.Response:
         return aiohttp_web.FileResponse(Path(__file__).with_name("commands.html"))
 
     async def get_commands(self, request: aiohttp_web.Request) -> aiohttp_web.Response:
-        commands_data = [
-            {"name": name, "response": response}
-            for name, response in sorted(self.command_replies.items())
-        ]
-        return aiohttp_web.json_response(commands_data)
+        return aiohttp_web.json_response(self.command_configs)
+
+    async def get_action_types(self, request: aiohttp_web.Request) -> aiohttp_web.Response:
+        return aiohttp_web.json_response(
+            [action_class.editor_schema() for action_class in ACTION_REGISTRY.values()]
+        )
+
+    async def get_state(self, request: aiohttp_web.Request) -> aiohttp_web.Response:
+        return aiohttp_web.json_response(self.state.values)
 
     async def save_commands(self, request: aiohttp_web.Request) -> aiohttp_web.Response:
         try:
             data = json.loads(await request.text())
-            replies = self._validate_command_replies(data)
-        except (ValueError, json.JSONDecodeError) as error:
+        except ValueError as error:
             return aiohttp_web.json_response({"error": str(error)}, status=400)
 
-        conflicts = replies.keys() & self._reserved_command_names
-        if conflicts:
-            names = ", ".join(f"!{name}" for name in sorted(conflicts))
-            return aiohttp_web.json_response(
-                {"error": f"These names belong to built-in commands: {names}"},
-                status=400,
-            )
-
-        async with self.command_save_lock:
-            temporary_path: Path | None = None
+        async with self.config_lock:
             try:
-                with NamedTemporaryFile(
-                    mode="w",
-                    encoding="utf-8",
-                    dir=COMMANDS_FILE.parent,
-                    delete=False,
-                ) as temporary_file:
-                    json.dump(
-                        [{"name": name, "response": response} for name, response in replies.items()],
-                        temporary_file,
-                        ensure_ascii=False,
-                        indent=2,
-                    )
-                    temporary_file.write("\n")
-                    temporary_path = Path(temporary_file.name)
-                temporary_path.replace(COMMANDS_FILE)
-            except OSError:
-                LOGGER.exception("Failed to save command replies to %s", COMMANDS_FILE)
-                if temporary_path is not None:
-                    try:
-                        temporary_path.unlink(missing_ok=True)
-                    except OSError:
-                        LOGGER.exception("Failed to remove temporary command file %s", temporary_path)
+                configs = self._validate_command_configs(data, self.state.values)
+            except ValueError as error:
+                return aiohttp_web.json_response({"error": str(error)}, status=400)
+
+            try:
+                _write_json_atomically(COMMANDS_FILE, {"version": 3, "commands": configs})
+            except (OSError, ValueError):
                 return aiohttp_web.json_response({"error": "Could not save commands."}, status=500)
 
-            self.command_replies = replies
+            self.command_configs = configs
+            self.command_config_by_name = {config["name"]: config for config in configs}
             self._register_dynamic_commands()
 
-        return aiohttp_web.json_response({"saved": len(replies)})
+        return aiohttp_web.json_response({"saved": len(configs)})
+
+    async def save_state(self, request: aiohttp_web.Request) -> aiohttp_web.Response:
+        try:
+            values = _validate_state_values(json.loads(await request.text()))
+        except ValueError as error:
+            return aiohttp_web.json_response({"error": str(error)}, status=400)
+
+        async with self.config_lock:
+            try:
+                self._validate_command_configs(self.command_configs, values)
+            except ValueError as error:
+                return aiohttp_web.json_response({"error": str(error)}, status=400)
+
+            try:
+                await self.state.replace(values)
+            except (OSError, ValueError):
+                return aiohttp_web.json_response({"error": "Could not save state."}, status=500)
+
+        return aiohttp_web.json_response({"saved": len(values)})
 
     async def event_oauth_authorized(self, payload: twitchio.authentication.UserTokenPayload) -> None:
         await self.add_token(payload.access_token, payload.refresh_token)
@@ -252,14 +524,6 @@ class MyComponent(commands.Component):
     @commands.Component.listener()
     async def event_message(self, payload: twitchio.ChatMessage) -> None:
         print(f"[{payload.broadcaster.name}] - {payload.chatter.name}: {payload.text}")
-
-    @commands.command(name="say")
-    async def say(self, ctx: commands.Context, *, message: str) -> None:
-        """Command which repeats what the invoker sends.
-
-        !say <message>
-        """
-        await ctx.send(message)
 
     @commands.command(name="commands")
     async def list_commands(self, ctx: commands.Context) -> None:

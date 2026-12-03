@@ -1,0 +1,203 @@
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+os.environ.setdefault("TWITCH_CLIENT_ID", "test-client")
+os.environ.setdefault("TWITCH_CLIENT_SECRET", "test-secret")
+os.environ.setdefault("TWITCH_BOT_ID", "test-bot")
+os.environ.setdefault("TWITCH_OWNER_ID", "test-owner")
+
+from actions import ActionOutput
+from main import Bot
+
+
+class CommandConfigTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.bot = SimpleNamespace(
+            _reserved_command_names=set(),
+            _validate_template=Bot._validate_template,
+        )
+
+    def validate(self, config: dict[str, object]) -> dict[str, object]:
+        return Bot._validate_command_configs(self.bot, [config], {})[0]
+
+    def test_disabled_setting_is_preserved(self) -> None:
+        config = self.validate(
+            {"name": "sample", "permission": "everyone", "actions": [], "enabled": False}
+        )
+
+        self.assertFalse(config["enabled"])
+
+    def test_current_config_requires_enabled_field(self) -> None:
+        with self.assertRaisesRegex(ValueError, "missing fields: enabled"):
+            self.validate({"name": "sample", "permission": "everyone", "actions": []})
+
+
+    def test_reply_action_does_not_require_state_variable(self) -> None:
+        config = self.validate(
+            {
+                "name": "sample",
+                "permission": "everyone",
+                "actions": [{"type": "reply", "response": "Hello {user}"}],
+                "enabled": True,
+            }
+        )
+
+        self.assertEqual(config["actions"], [{"type": "reply", "response": "Hello {user}"}])
+
+    def test_say_action_uses_shared_chat_message_schema(self) -> None:
+        config = self.validate(
+            {
+                "name": "sample",
+                "permission": "everyone",
+                "actions": [{"type": "say", "response": "Hello {user}"}],
+                "enabled": True,
+            }
+        )
+
+        self.assertEqual(config["actions"], [{"type": "say", "response": "Hello {user}"}])
+
+    def test_legacy_response_field_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "unsupported fields: response"):
+            self.validate(
+                {
+                    "name": "sample",
+                    "response": "Hello",
+                    "permission": "everyone",
+                    "actions": [],
+                    "enabled": True,
+                }
+            )
+
+    def test_version_2_command_file_is_not_loaded(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "commands.json"
+            path.write_text(json.dumps({"version": 2, "commands": []}), encoding="utf-8")
+            with patch("main.COMMANDS_FILE", path):
+                with self.assertRaisesRegex(RuntimeError, "unsupported format"):
+                    Bot._read_command_configs(SimpleNamespace())
+
+    def test_command_without_reply_action_is_valid(self) -> None:
+        config = self.validate(
+            {"name": "sample", "permission": "everyone", "actions": [], "enabled": True}
+        )
+
+        self.assertEqual(config["actions"], [])
+
+    def test_vips_permission_is_supported(self) -> None:
+        config = self.validate(
+            {"name": "sample", "permission": "vips", "actions": [], "enabled": True}
+        )
+
+        self.assertEqual(config["permission"], "vips")
+
+    def test_enabled_setting_must_be_boolean(self) -> None:
+        with self.assertRaisesRegex(ValueError, "enabled setting must be a boolean"):
+            self.validate(
+                {"name": "sample", "permission": "everyone", "actions": [], "enabled": 0}
+            )
+
+
+class CommandPermissionTests(unittest.IsolatedAsyncioTestCase):
+    def make_bot(self) -> SimpleNamespace:
+        return SimpleNamespace(
+            config_lock=asyncio.Lock(),
+            command_config_by_name={
+                "sample": {
+                    "name": "sample",
+                    "permission": "vips",
+                    "actions": [{"type": "reply", "response": "Hello"}],
+                    "enabled": True,
+                }
+            },
+            state=SimpleNamespace(
+                apply_actions=AsyncMock(return_value=({}, [ActionOutput("Hello", {}, "reply")]))
+            ),
+            _render_response=Bot._render_response,
+        )
+
+    def make_context(self, *, vip: bool, moderator: bool) -> SimpleNamespace:
+        return SimpleNamespace(
+            chatter=SimpleNamespace(vip=vip, moderator=moderator, id="viewer", name="Viewer"),
+            broadcaster=SimpleNamespace(id="broadcaster"),
+            is_owner=lambda: False,
+            reply=AsyncMock(),
+            send=AsyncMock(),
+        )
+
+    async def test_vip_permission_allows_moderators_without_vip_status(self) -> None:
+        bot = self.make_bot()
+        context = self.make_context(vip=False, moderator=True)
+
+        await Bot.invoke_command(bot, "sample", context, "")
+
+        context.reply.assert_awaited_once_with("Hello")
+        bot.state.apply_actions.assert_awaited_once_with(
+            [{"type": "reply", "response": "Hello"}], user="Viewer", args=""
+        )
+
+    async def test_vip_permission_rejects_regular_users(self) -> None:
+        bot = self.make_bot()
+        context = self.make_context(vip=False, moderator=False)
+
+        await Bot.invoke_command(bot, "sample", context, "")
+
+        context.reply.assert_awaited_once_with("Only channel VIPs or moderators can use this command.")
+        bot.state.apply_actions.assert_not_awaited()
+
+    async def test_vip_permission_allows_vips(self) -> None:
+        bot = self.make_bot()
+        context = self.make_context(vip=True, moderator=False)
+
+        await Bot.invoke_command(bot, "sample", context, "")
+
+        context.reply.assert_awaited_once_with("Hello")
+        bot.state.apply_actions.assert_awaited_once_with(
+            [{"type": "reply", "response": "Hello"}], user="Viewer", args=""
+        )
+
+    async def test_command_without_reply_action_does_not_send_a_message(self) -> None:
+        bot = self.make_bot()
+        bot.command_config_by_name["sample"]["actions"] = []
+        bot.state.apply_actions = AsyncMock(return_value=({}, []))
+        context = self.make_context(vip=True, moderator=False)
+
+        await Bot.invoke_command(bot, "sample", context, "")
+
+        context.reply.assert_not_awaited()
+
+    async def test_say_action_sends_without_replying(self) -> None:
+        bot = self.make_bot()
+        bot.command_config_by_name["sample"]["actions"] = [
+            {"type": "say", "response": "Hello {user}"}
+        ]
+        bot.state.apply_actions = AsyncMock(
+            return_value=({}, [ActionOutput("Hello {user}", {}, "send")])
+        )
+        context = self.make_context(vip=True, moderator=False)
+
+        await Bot.invoke_command(bot, "sample", context, "")
+
+        context.send.assert_awaited_once_with("Hello Viewer")
+        context.reply.assert_not_awaited()
+
+    async def test_append_action_requires_arguments_when_template_uses_args(self) -> None:
+        bot = self.make_bot()
+        bot.command_config_by_name["sample"]["actions"] = [
+            {"type": "append", "variable": "notes", "value": "{args}"}
+        ]
+        context = self.make_context(vip=True, moderator=False)
+
+        await Bot.invoke_command(bot, "sample", context, "")
+
+        context.reply.assert_awaited_once_with("Usage: !sample <text>")
+        bot.state.apply_actions.assert_not_awaited()
+
+
+if __name__ == "__main__":
+    unittest.main()

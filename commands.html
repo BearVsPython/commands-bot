@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Bot commands</title>
+  <title>Bot commands and state</title>
   <style>
     :root {
       color-scheme: dark;
@@ -11,162 +11,814 @@
       background: #10131b;
       color: #eef0f6;
     }
-    body { margin: 0 auto; max-width: 860px; padding: 32px 20px 60px; }
+    body { margin: 0 auto; max-width: 1000px; padding: 32px 20px 60px; }
     h1 { margin-bottom: 4px; }
+    h2 { margin-top: 0; }
     p { color: #aab1c2; }
-    .panel, .command {
+    .panel, .command, .variable {
       background: #191e2a;
       border: 1px solid #30384a;
-      border-radius: 12px;
+      border-radius: 4px;
       padding: 18px;
       margin: 16px 0;
     }
-    .command { display: grid; gap: 10px; }
-    label { color: #cbd1df; font-size: 14px; }
-    input, textarea, button {
+    .command { display: grid; gap: 12px; }
+    .variable-list, .command-list, .actions-list { display: grid; gap: 12px; }
+    .variable-list:not(:empty) { margin-top: 24px; }
+    label { color: #cbd1df; font-size: 14px; display: grid; gap: 5px; }
+    input, textarea, select, button {
       box-sizing: border-box;
       border: 1px solid #3a455b;
-      border-radius: 7px;
+      border-radius: 4px;
       background: #10131b;
       color: inherit;
       font: inherit;
-      padding: 10px 12px;
+      padding: 8px 10px;
     }
-    input, textarea { width: 100%; }
-    textarea { min-height: 76px; resize: vertical; }
+    input, select, button { height: 42px; }
+    input, textarea, select { width: 100%; min-width: 0; }
+    textarea { min-height: 80px; resize: vertical; }
     button { background: #7654db; border-color: #7654db; cursor: pointer; font-weight: 650; }
     button:hover { background: #8969e8; }
     button.secondary { background: transparent; border-color: #59647a; }
     button.danger { background: transparent; border-color: #aa5968; color: #ffb9c3; }
     .actions { display: flex; flex-wrap: wrap; gap: 10px; }
-    .add-fields { display: grid; grid-template-columns: minmax(140px, 1fr) 2fr auto; gap: 10px; align-items: end; }
+    .form-grid { display: grid; grid-template-columns: minmax(150px, 1fr) minmax(180px, 2fr) auto; gap: 12px; align-items: end; }
+    .add-fields { display: grid; grid-template-columns: minmax(150px, 1fr) 2fr auto; gap: 12px; align-items: end; }
+    .command-create-fields { grid-template-columns: minmax(150px, 1fr) minmax(180px, 2fr) minmax(140px, 1fr); }
+    .variable { display: grid; grid-template-columns: minmax(150px, 1fr) 2fr auto; gap: 12px; align-items: start; margin: 0; }
+    .variable code { padding: 10px 0; color: #d3c7ff; }
+    .command.disabled { border-color: #59647a; background: #141720; }
+    .action-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: end;
+      padding: 12px;
+      border: 1px solid #3a455b;
+      border-radius: 4px;
+      background: #141923;
+    }
+    .action-row textarea { height: 42px; min-height: 42px; }
+    .action-row > [data-action-type] { flex: 0 0 140px; width: 140px; }
+    .action-row > .action-field { flex: 1 1 180px; min-width: 160px; }
+    .action-row > [data-action-remove] { margin-left: auto; }
+    .action-drag-handle { flex: 0 0 38px; width: 38px; cursor: grab; padding: 9px; touch-action: none; }
+    .action-drag-handle:active { cursor: grabbing; }
+    .action-row.dragging { opacity: 0.45; }
+    .actions-list { margin-top: 6px; }
+    .actions-header { color: #aab1c2; font-size: 14px; }
     #status { min-height: 24px; color: #aeb8cc; }
     #status.error { color: #ff9aa9; }
-    @media (max-width: 620px) {
-      .add-fields { grid-template-columns: 1fr; }
+    code { color: #d3c7ff; }
+    @media (max-width: 720px) {
       body { padding: 24px 14px 40px; }
+      .form-grid, .add-fields, .variable { grid-template-columns: 1fr; }
+      .action-row { display: grid; grid-template-columns: 1fr; }
+      .action-row > [data-action-type] { width: 100%; }
+      .action-row > .action-field { min-width: 0; }
+      .action-row > [data-action-remove] { justify-self: start; margin-left: 0; }
     }
   </style>
 </head>
 <body>
-  <h1>Bot commands</h1>
-  <p>Edit the bot's reply commands. The editor is available on this computer at <code>http://localhost:9000</code>.</p>
-  <p>Use <code>{user}</code> for the chatter's name and <code>{args}</code> for text after the command. Replies are limited to 450 characters.</p>
+  <h1>Bot commands and state</h1>
 
-  <section id="commands" aria-live="polite"></section>
+  <section>
+    <h2>Commands</h2>
+    <div class="panel">
+      <h3>Add command</h3>
+      <div class="form-grid command-create-fields">
+        <label>Command name (without !)
+          <input id="new-command-name" maxlength="25" placeholder="hello" title="Command names cannot contain spaces and must use lowercase letters, numbers, or underscores.">
+        </label>
+        <label>Permission
+          <select id="new-command-permission"></select>
+        </label>
+        <label>Status
+          <select id="new-command-enabled">
+            <option value="true">Enabled</option>
+            <option value="false">Disabled</option>
+          </select>
+        </label>
+      </div>
+      <div class="actions-header" title="Actions run from top to bottom in the order shown. Drag an action to reorder it.">Actions</div>
+      <div id="new-command-actions" class="actions-list"></div>
+      <div class="actions">
+        <button id="add-new-command-action" class="secondary" type="button">Add action</button>
+        <button id="add-command" type="button">Add command</button>
+      </div>
+    </div>
+    <p>Commands run actions in order. Reply actions send a reply; Say in chat sends a regular chat message. Commands without a message action stay silent. Message actions can use <code>{user}</code>, <code>{args}</code>, and scalar state values such as <code>{state.notes}</code>; Append to list can use <code>{args}</code> or <code>{user}</code>. Command edits save automatically; additions, removals, and enable changes save immediately. Disabled commands stay saved but do not run in chat.</p>
+    <div id="commands" class="command-list"></div>
+  </section>
 
   <section class="panel">
-    <h2>Add a command</h2>
+    <h2>State variables</h2>
     <div class="add-fields">
-      <label>Command name (without !)
-        <input id="new-name" maxlength="25" placeholder="hello">
+      <label>New variable name
+        <input id="new-variable-name" maxlength="50" placeholder="variable_name" title="Variable names cannot contain spaces; use underscores instead.">
       </label>
-      <label>Reply
-        <input id="new-response" maxlength="450" placeholder="Hi {user}!">
+      <label>Type
+        <select id="new-variable-type">
+          <option value="number">Number</option>
+          <option value="text">Text</option>
+          <option value="list">List</option>
+          <option value="object">Object</option>
+          <option value="boolean">Boolean</option>
+          <option value="null">Null</option>
+        </select>
       </label>
-      <button id="add" type="button">Add</button>
+      <button id="add-variable" type="button">Add variable</button>
+    </div>
+    <div id="variables" class="variable-list"></div>
+    <div class="actions">
+      <button id="save-state" type="button">Save state</button>
     </div>
   </section>
 
   <div class="actions">
-    <button id="save" type="button">Save changes</button>
     <button id="reload" class="secondary" type="button">Reload</button>
+    <button id="retry-commands" class="secondary" type="button" hidden>Retry saving commands</button>
   </div>
   <p id="status" role="status"></p>
 
   <script>
     const commandList = document.querySelector("#commands");
+    const variableList = document.querySelector("#variables");
     const status = document.querySelector("#status");
+    const newCommandActionsList = document.querySelector("#new-command-actions");
     let commands = [];
+    let actionTypes = [];
+    let actionTypesByName = new Map();
+    let newCommandActions = [];
+    let stateValues = {};
+    let commandSaveTimer;
+    let commandSaveQueue = Promise.resolve();
+    let commandSaveRevision = 0;
+    let commandDirty = false;
+    let stateDirty = false;
+    let dataLoaded = false;
 
     function setStatus(message, isError = false) {
       status.textContent = message;
       status.classList.toggle("error", isError);
     }
 
-    function render() {
-      commandList.replaceChildren();
-      for (const [index, command] of commands.entries()) {
-        const card = document.createElement("article");
-        card.className = "command";
+    function setEditorEnabled(enabled) {
+      for (const control of document.querySelectorAll("input, textarea, select, button")) {
+        if (control.id !== "reload") control.disabled = !enabled;
+      }
+    }
 
-        const nameLabel = document.createElement("label");
-        nameLabel.textContent = "Command name (without !)";
-        const name = document.createElement("input");
-        name.maxLength = 25;
-        name.value = command.name;
-        name.dataset.field = "name";
-        nameLabel.append(name);
+    function warnBeforeLeaving(event) {
+      if (!commandDirty && !stateDirty) return;
+      event.preventDefault();
+      event.returnValue = "";
+    }
 
-        const responseLabel = document.createElement("label");
-        responseLabel.textContent = "Reply";
-        const response = document.createElement("textarea");
-        response.maxLength = 450;
-        response.value = command.response;
-        response.dataset.field = "response";
-        responseLabel.append(response);
+    function makeLabel(text, control) {
+      const label = document.createElement("label");
+      label.textContent = text;
+      label.append(control);
+      return label;
+    }
+
+    function initialValueForType(type) {
+      switch (type) {
+        case "number": return 0;
+        case "text": return "";
+        case "list": return [];
+        case "object": return {};
+        case "boolean": return false;
+        case "null": return null;
+        default: throw new Error("Choose a valid state type.");
+      }
+    }
+
+    function readStateForm() {
+      const values = Object.create(null);
+      for (const row of variableList.querySelectorAll(".variable")) {
+        const name = row.dataset.name;
+        try {
+          values[name] = JSON.parse(row.querySelector("[data-value]").value);
+        } catch {
+          throw new Error(`State variable "${name}" must contain valid JSON.`);
+        }
+      }
+      return values;
+    }
+
+    function readCommandsForm(changedRow, changedType) {
+      return [...commandList.querySelectorAll(".command")].map((card) => ({
+        name: card.querySelector('[data-field="name"]').value.trim(),
+        permission: card.querySelector('[data-field="permission"]').value,
+        enabled: card.dataset.enabled !== "false",
+        actions: readActionList(card.querySelector(".actions-list"), changedRow, changedType)
+      }));
+    }
+
+    function renderState() {
+      variableList.replaceChildren();
+      for (const [name, value] of Object.entries(stateValues)) {
+        const row = document.createElement("div");
+        row.className = "variable";
+        row.dataset.name = name;
+
+        const key = document.createElement("code");
+        key.textContent = name;
+        key.title = "Variable names cannot contain spaces; use underscores instead.";
+        const valueInput = document.createElement("textarea");
+        valueInput.dataset.value = "";
+        valueInput.value = JSON.stringify(value, null, 2);
 
         const remove = document.createElement("button");
         remove.className = "danger";
         remove.type = "button";
         remove.textContent = "Remove";
         remove.addEventListener("click", () => {
-          commands.splice(index, 1);
-          render();
+          try {
+            stateValues = readStateForm();
+            delete stateValues[name];
+            commands = readCommandsForm();
+            stateDirty = true;
+            render();
+            setStatus("State changed. Save state to persist it.");
+          } catch (error) {
+            setStatus(error.message, true);
+          }
         });
 
-        card.append(nameLabel, responseLabel, remove);
+        row.append(key, valueInput, remove);
+        variableList.append(row);
+      }
+    }
+
+    function stateValueMatchesType(value, stateType) {
+      switch (stateType) {
+        case "number": return typeof value === "number" && Number.isFinite(value);
+        case "text": return typeof value === "string";
+        case "list": return Array.isArray(value);
+        case "object": return value !== null && typeof value === "object" && !Array.isArray(value);
+        case "boolean": return typeof value === "boolean";
+        case "null": return value === null;
+        default: throw new Error(`Unsupported state variable type: ${stateType}`);
+      }
+    }
+
+    function stateVariableOptions(field, selectedName) {
+      const candidates = Object.entries(stateValues).filter(([, value]) =>
+        stateValueMatchesType(value, field.state_type)
+      );
+      const select = document.createElement("select");
+      select.title = field.title || "Choose a state variable.";
+      if (candidates.length === 0) {
+        const option = document.createElement("option");
+        option.value = "";
+        option.textContent = field.empty_text || "Add a matching state variable first";
+        select.append(option);
+        return select;
+      }
+      for (const [name] of candidates) {
+        const option = document.createElement("option");
+        option.value = name;
+        option.textContent = name;
+        option.selected = name === selectedName;
+        select.append(option);
+      }
+      if (!candidates.some(([name]) => name === selectedName)) select.selectedIndex = 0;
+      return select;
+    }
+
+    function actionDefinition(type) {
+      const definition = actionTypesByName.get(type);
+      if (!definition) throw new Error(`Unsupported action type: ${type}`);
+      return definition;
+    }
+
+    function defaultActionType() {
+      const type = actionTypes.find((definition) => definition.default_for_new_command)?.type
+        || actionTypes[0]?.type;
+      if (!type) throw new Error("No command action types are available.");
+      return type;
+    }
+
+    function createDefaultAction(type) {
+      const definition = actionDefinition(type);
+      const action = { type };
+      for (const field of definition.fields) {
+        if (field.control === "state-variable") {
+          action[field.name] = Object.entries(stateValues).find(([, value]) =>
+            stateValueMatchesType(value, field.state_type)
+          )?.[0] ?? "";
+        } else if (Object.hasOwn(field, "default")) {
+          action[field.name] = field.default;
+        } else {
+          action[field.name] = field.control === "number" ? 0 : "";
+        }
+      }
+      return action;
+    }
+
+    function readActionList(actionsList, changedRow, changedType) {
+      return [...actionsList.querySelectorAll(".action-row")].map((row) => {
+        if (row === changedRow) return createDefaultAction(changedType);
+        const type = row.querySelector("[data-action-type]").value;
+        const definition = actionDefinition(type);
+        const action = { type };
+        for (const field of definition.fields) {
+          const control = row.querySelector(`[data-action-field="${field.name}"]`);
+          action[field.name] = field.control === "number" ? Number(control.value) : control.value;
+        }
+        return action;
+      });
+    }
+
+    function createActionField(field, value) {
+      let control;
+      if (field.control === "state-variable") {
+        control = stateVariableOptions(field, value);
+      } else if (field.control === "textarea") {
+        control = document.createElement("textarea");
+      } else if (field.control === "text" || field.control === "number") {
+        control = document.createElement("input");
+        control.type = field.control;
+      } else if (field.control === "select") {
+        control = document.createElement("select");
+        for (const optionData of field.options || []) {
+          const option = document.createElement("option");
+          option.value = optionData.value;
+          option.textContent = optionData.label;
+          control.append(option);
+        }
+      } else {
+        throw new Error(`Unsupported action editor control: ${field.control}`);
+      }
+
+      control.dataset.actionField = field.name;
+      if (field.control !== "state-variable" && field.control !== "select") {
+        control.value = value ?? "";
+      } else if (field.control === "select") {
+        control.value = value ?? field.default ?? "";
+      }
+      if (field.title) control.title = field.title;
+      if (field.placeholder) control.placeholder = field.placeholder;
+      if (field.max_length !== undefined) control.maxLength = field.max_length;
+      if (field.step !== undefined) control.step = field.step;
+      if (field.min !== undefined) control.min = field.min;
+      if (field.max !== undefined) control.max = field.max;
+      const label = makeLabel(field.label, control);
+      label.classList.add("action-field");
+      return label;
+    }
+
+    function createActionRow(action, onRemove, onTypeChange) {
+      const row = document.createElement("div");
+      row.className = "action-row";
+
+      const dragHandle = document.createElement("button");
+      dragHandle.className = "secondary action-drag-handle";
+      dragHandle.type = "button";
+      dragHandle.draggable = true;
+      dragHandle.textContent = "↕";
+      dragHandle.title = "Drag to change when this action runs.";
+      dragHandle.setAttribute("aria-label", "Drag to reorder action");
+
+      const type = document.createElement("select");
+      type.dataset.actionType = "";
+      for (const definition of actionTypes) {
+        const option = document.createElement("option");
+        option.value = definition.type;
+        option.textContent = definition.label;
+        option.selected = action.type === definition.type;
+        type.append(option);
+      }
+      type.title = actionDefinition(action.type).description;
+
+      const remove = document.createElement("button");
+      remove.className = "danger";
+      remove.type = "button";
+      remove.textContent = "Remove action";
+      remove.dataset.actionRemove = "";
+      remove.addEventListener("click", onRemove);
+      type.addEventListener("change", () => onTypeChange(row, type.value));
+
+      row.append(dragHandle, type);
+      const definition = actionDefinition(action.type);
+      for (const field of definition.fields) {
+        row.append(createActionField(field, action[field.name]));
+      }
+      row.append(remove);
+      return row;
+    }
+
+    function enableActionReordering(actionsList, onReorder) {
+      let draggedActionRow;
+      let actionOrderChanged = false;
+      actionsList.addEventListener("dragstart", (event) => {
+        const handle = event.target.closest(".action-drag-handle");
+        if (!handle) return;
+        draggedActionRow = handle.closest(".action-row");
+        actionOrderChanged = false;
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", "action");
+        draggedActionRow.classList.add("dragging");
+      });
+      actionsList.addEventListener("dragover", (event) => {
+        if (!draggedActionRow) return;
+        const targetRow = event.target.closest(".action-row");
+        if (!targetRow || targetRow === draggedActionRow) return;
+        event.preventDefault();
+        const insertBefore = event.clientY < targetRow.getBoundingClientRect().top + targetRow.offsetHeight / 2;
+        const reference = insertBefore ? targetRow : targetRow.nextElementSibling;
+        if (reference === draggedActionRow) return;
+        actionsList.insertBefore(draggedActionRow, reference);
+        actionOrderChanged = true;
+      });
+      actionsList.addEventListener("drop", (event) => {
+        if (draggedActionRow) event.preventDefault();
+      });
+      actionsList.addEventListener("dragend", () => {
+        if (!draggedActionRow) return;
+        draggedActionRow.classList.remove("dragging");
+        draggedActionRow = undefined;
+        if (actionOrderChanged) onReorder();
+      });
+    }
+
+    function populatePermissionOptions(select, selectedPermission) {
+      select.title = "Choose who can use this command: everyone, moderators, or VIPs and moderators.";
+      for (const [value, labelText] of [
+        ["everyone", "Everyone"],
+        ["moderators", "Moderators"],
+        ["vips", "VIPs or moderators"]
+      ]) {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = labelText;
+        option.selected = value === selectedPermission;
+        select.append(option);
+      }
+    }
+
+    function renderNewCommandActions() {
+      newCommandActionsList.replaceChildren();
+      newCommandActions.forEach((action, actionIndex) => {
+        newCommandActionsList.append(createActionRow(
+          action,
+          () => {
+            try {
+              newCommandActions = readActionList(newCommandActionsList);
+              newCommandActions.splice(actionIndex, 1);
+              renderNewCommandActions();
+            } catch (error) {
+              setStatus(error.message, true);
+            }
+          },
+          (row, nextType) => {
+            try {
+              newCommandActions = readActionList(newCommandActionsList, row, nextType);
+              renderNewCommandActions();
+            } catch (error) {
+              setStatus(error.message, true);
+            }
+          }
+        ));
+      });
+    }
+
+    function renderCommands() {
+      commandList.replaceChildren();
+      for (const [commandIndex, command] of commands.entries()) {
+        const card = document.createElement("article");
+        card.className = "command";
+        const enabled = command.enabled !== false;
+        card.dataset.enabled = String(enabled);
+        card.classList.toggle("disabled", !enabled);
+
+        const name = document.createElement("input");
+        name.maxLength = 25;
+        name.value = command.name;
+        name.dataset.field = "name";
+        name.title = "Command names cannot contain spaces and must use lowercase letters, numbers, or underscores.";
+
+        const permission = document.createElement("select");
+        permission.dataset.field = "permission";
+        populatePermissionOptions(permission, command.permission);
+
+        const details = document.createElement("div");
+        details.className = "form-grid";
+        details.append(
+          makeLabel("Command name", name),
+          makeLabel("Permission", permission)
+        );
+
+        const toggle = document.createElement("button");
+        toggle.className = "secondary";
+        toggle.type = "button";
+        toggle.textContent = enabled ? "Disable command" : "Enable command";
+        toggle.addEventListener("click", () => {
+          try {
+            commands = readCommandsForm();
+            commands[commandIndex].enabled = !commands[commandIndex].enabled;
+            renderCommands();
+            scheduleCommandSave(true);
+          } catch (error) {
+            setStatus(error.message, true);
+          }
+        });
+        details.append(toggle);
+
+        const actionsHeader = document.createElement("div");
+        actionsHeader.className = "actions-header";
+        actionsHeader.textContent = "Actions";
+        actionsHeader.title = "Actions run from top to bottom in the order shown. Drag an action to reorder it.";
+        const actionsList = document.createElement("div");
+        actionsList.className = "actions-list";
+        actionsList.title = "Actions run from top to bottom in the order shown. Drag an action by its handle to reorder it.";
+        enableActionReordering(actionsList, () => {
+          try {
+            commands = readCommandsForm();
+            renderCommands();
+            scheduleCommandSave(true);
+          } catch (error) {
+            setStatus(error.message, true);
+          }
+        });
+
+        for (const [actionIndex, action] of command.actions.entries()) {
+          actionsList.append(createActionRow(
+            action,
+            () => {
+              try {
+                commands = readCommandsForm();
+                commands[commandIndex].actions.splice(actionIndex, 1);
+                renderCommands();
+                scheduleCommandSave(true);
+              } catch (error) {
+                setStatus(error.message, true);
+              }
+            },
+            (row, nextType) => {
+              try {
+                commands = readCommandsForm(row, nextType);
+                renderCommands();
+                scheduleCommandSave(true);
+              } catch (error) {
+                setStatus(error.message, true);
+              }
+            }
+          ));
+        }
+
+        const addAction = document.createElement("button");
+        addAction.className = "secondary";
+        addAction.type = "button";
+        addAction.textContent = "Add action";
+        addAction.addEventListener("click", () => {
+          try {
+            commands = readCommandsForm();
+            commands[commandIndex].actions.push(createDefaultAction(defaultActionType()));
+            renderCommands();
+            scheduleCommandSave(true);
+          } catch (error) {
+            setStatus(error.message, true);
+          }
+        });
+
+        const removeCommand = document.createElement("button");
+        removeCommand.className = "danger";
+        removeCommand.type = "button";
+        removeCommand.textContent = "Remove command";
+        removeCommand.addEventListener("click", () => {
+          try {
+            commands = readCommandsForm();
+            commands.splice(commandIndex, 1);
+            renderCommands();
+            scheduleCommandSave(true);
+          } catch (error) {
+            setStatus(error.message, true);
+          }
+        });
+
+        card.append(details, actionsHeader, actionsList, addAction, removeCommand);
         commandList.append(card);
       }
     }
 
-    async function loadCommands() {
+    function render() {
+      renderState();
+      renderCommands();
+    }
+
+    async function loadAll() {
+      setEditorEnabled(false);
       setStatus("Loading...");
       try {
-        const response = await fetch("/api/commands");
-        if (!response.ok) throw new Error("Could not load commands.");
-        commands = await response.json();
+        const [commandsResponse, stateResponse, actionTypesResponse] = await Promise.all([
+          fetch("/api/commands"),
+          fetch("/api/state"),
+          fetch("/api/action-types")
+        ]);
+        if (!commandsResponse.ok || !stateResponse.ok || !actionTypesResponse.ok) {
+          throw new Error("Could not load commands, state, and action types.");
+        }
+        commands = await commandsResponse.json();
+        stateValues = await stateResponse.json();
+        actionTypes = await actionTypesResponse.json();
+        if (!Array.isArray(actionTypes) || actionTypes.length === 0) {
+          throw new Error("No command action types are available.");
+        }
+        actionTypesByName = new Map(actionTypes.map((definition) => [definition.type, definition]));
+        commandDirty = false;
+        stateDirty = false;
+        dataLoaded = true;
+        document.querySelector("#retry-commands").hidden = true;
         render();
-        setStatus(`${commands.length} commands loaded.`);
+        setEditorEnabled(true);
+        setStatus(`${commands.length} commands and ${Object.keys(stateValues).length} state variables loaded.`);
       } catch (error) {
+        setEditorEnabled(dataLoaded);
         setStatus(error.message, true);
       }
     }
 
-    document.querySelector("#add").addEventListener("click", () => {
-      const name = document.querySelector("#new-name").value.trim();
-      const response = document.querySelector("#new-response").value;
-      commands.push({ name, response });
-      document.querySelector("#new-name").value = "";
-      document.querySelector("#new-response").value = "";
-      render();
-      setStatus("Command added. Save changes to activate it.");
-    });
-
-    document.querySelector("#save").addEventListener("click", async () => {
-      const updates = [...commandList.querySelectorAll(".command")].map((card) => ({
-        name: card.querySelector('[data-field="name"]').value.trim(),
-        response: card.querySelector('[data-field="response"]').value
-      }));
-      setStatus("Saving...");
+    document.querySelector("#add-variable").addEventListener("click", () => {
       try {
-        const response = await fetch("/api/commands", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(updates)
-        });
-        const result = await response.json();
-        if (!response.ok) throw new Error(result.error || "Could not save commands.");
-        commands = updates;
+        const name = document.querySelector("#new-variable-name").value.trim();
+        const type = document.querySelector("#new-variable-type").value;
+        const value = initialValueForType(type);
+        stateValues = readStateForm();
+        if (!/^[a-zA-Z_][a-zA-Z0-9_]{0,49}$/.test(name)) {
+          throw new Error("Variable names must start with a letter or underscore and contain only letters, numbers, or underscores.");
+        }
+        if (Object.hasOwn(stateValues, name)) throw new Error(`Variable "${name}" already exists.`);
+        stateValues[name] = value;
+        commands = readCommandsForm();
+        document.querySelector("#new-variable-name").value = "";
+        document.querySelector("#new-variable-type").value = "number";
+        stateDirty = true;
         render();
-        setStatus(`${result.saved} commands saved and active.`);
+        setStatus("Variable added. Save state to persist it.");
       } catch (error) {
         setStatus(error.message, true);
       }
     });
 
-    document.querySelector("#reload").addEventListener("click", loadCommands);
-    loadCommands();
+    document.querySelector("#save-state").addEventListener("click", async () => {
+      try {
+        const values = readStateForm();
+        setStatus("Saving state...");
+        const response = await fetch("/api/state", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(values)
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Could not save state.");
+        stateValues = values;
+        commands = readCommandsForm();
+        stateDirty = false;
+        render();
+        setStatus(`${result.saved} state variables saved.`);
+      } catch (error) {
+        stateDirty = true;
+        setStatus(error.message, true);
+      }
+    });
+
+    populatePermissionOptions(document.querySelector("#new-command-permission"), "everyone");
+    renderNewCommandActions();
+    enableActionReordering(newCommandActionsList, () => {
+      try {
+        newCommandActions = readActionList(newCommandActionsList);
+        renderNewCommandActions();
+      } catch (error) {
+        setStatus(error.message, true);
+      }
+    });
+
+    document.querySelector("#add-new-command-action").addEventListener("click", () => {
+      try {
+        newCommandActions = readActionList(newCommandActionsList);
+        newCommandActions.push(createDefaultAction(defaultActionType()));
+        renderNewCommandActions();
+      } catch (error) {
+        setStatus(error.message, true);
+      }
+    });
+
+    document.querySelector("#add-command").addEventListener("click", () => {
+      try {
+        const name = document.querySelector("#new-command-name").value.trim();
+        const permission = document.querySelector("#new-command-permission").value;
+        const enabled = document.querySelector("#new-command-enabled").value === "true";
+        const actions = readActionList(newCommandActionsList);
+        commands = readCommandsForm();
+        commands.push({
+          name,
+          permission,
+          actions,
+          enabled
+        });
+        document.querySelector("#new-command-name").value = "";
+        document.querySelector("#new-command-permission").value = "everyone";
+        document.querySelector("#new-command-enabled").value = "true";
+        newCommandActions = [];
+        renderNewCommandActions();
+        renderCommands();
+        scheduleCommandSave(true);
+      } catch (error) {
+        setStatus(error.message, true);
+      }
+    });
+
+    async function saveCommands(revision) {
+      let updates;
+      try {
+        updates = readCommandsForm();
+      } catch (error) {
+        if (revision === commandSaveRevision) {
+          const message = `Autosave failed: ${error.message}`;
+          setStatus(message, true);
+          window.alert(message);
+        }
+        return;
+      }
+
+      const save = async () => {
+        try {
+          const response = await fetch("/api/commands", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(updates)
+          });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || "Could not save commands.");
+          if (revision === commandSaveRevision) {
+            commands = updates;
+            commandDirty = false;
+            document.querySelector("#retry-commands").hidden = true;
+            setStatus(`${result.saved} commands saved.`);
+          }
+        } catch (error) {
+          if (revision === commandSaveRevision) {
+            commandDirty = true;
+            document.querySelector("#retry-commands").hidden = false;
+            const message = `Autosave failed: ${error.message}`;
+            setStatus(message, true);
+            window.alert(message);
+          }
+        }
+      };
+
+      commandSaveQueue = commandSaveQueue.then(save, save);
+      await commandSaveQueue;
+    }
+
+    function scheduleCommandSave(immediate = false) {
+      commandDirty = true;
+      const revision = ++commandSaveRevision;
+      document.querySelector("#retry-commands").hidden = true;
+      if (commandSaveTimer) clearTimeout(commandSaveTimer);
+      setStatus(immediate ? "Saving command changes..." : "Command changes pending...");
+      if (!immediate) {
+        commandSaveTimer = setTimeout(() => {
+          commandSaveTimer = undefined;
+          void saveCommands(revision);
+        }, 600);
+        return;
+      }
+      return saveCommands(revision);
+    }
+
+    commandList.addEventListener("input", () => scheduleCommandSave());
+    commandList.addEventListener("change", () => scheduleCommandSave());
+    variableList.addEventListener("input", () => {
+      stateDirty = true;
+      setStatus("State changes pending. Save state to persist them.");
+    });
+
+    document.querySelector("#retry-commands").addEventListener("click", () => {
+      scheduleCommandSave(true);
+    });
+    document.querySelector("#reload").addEventListener("click", async () => {
+      if (stateDirty) {
+        setStatus("Save state changes before reloading.");
+        return;
+      }
+      if (commandSaveTimer) {
+        clearTimeout(commandSaveTimer);
+        commandSaveTimer = undefined;
+      }
+      if (commandDirty) {
+        await scheduleCommandSave(true);
+        if (commandDirty) return;
+      }
+      loadAll();
+    });
+    window.addEventListener("beforeunload", warnBeforeLeaving);
+    loadAll();
   </script>
 </body>
 </html>
