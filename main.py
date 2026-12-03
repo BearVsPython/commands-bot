@@ -243,7 +243,7 @@ class MyComponent(commands.Component):
         
         !chud
         """
-        await ctx.reply("I have 690 hours in tyr")
+        await ctx.reply("I have over 735 hours in tyr.")
 
     @commands.command(name="lurk")
     async def lurk(self, ctx: commands.Context) -> None:
@@ -251,7 +251,15 @@ class MyComponent(commands.Component):
         
         !lurk
         """
-        await ctx.reply("")
+        await ctx.reply("I'm lurking...")
+
+    @commands.command(name="kermegnant")
+    async def kermegnant(self, ctx: commands.Context) -> None:
+        """Command that
+        
+        !kermegnant
+        """
+        await ctx.reply("Bjorn can do a very good impression of Kermit the Frog.")
 
 
 
