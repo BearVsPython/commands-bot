@@ -1,11 +1,16 @@
 import asyncio
+import json
 import logging
 import os
 import random
+import re
+import string
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING
 
 import asqlite
+from aiohttp import web as aiohttp_web
 
 import twitchio
 from dotenv import load_dotenv
@@ -19,6 +24,9 @@ if TYPE_CHECKING:
 load_dotenv()
 
 LOGGER = logging.getLogger("Bot")
+COMMANDS_FILE = Path(__file__).with_name("commands.json")
+COMMAND_NAME_PATTERN = re.compile(r"^[a-z0-9_]{1,25}$")
+COMMAND_FIELDS = {"user", "args"}
 
 def setting(name: str) -> str:
     value = os.getenv(name)
@@ -35,6 +43,10 @@ OWNER_ID = setting("TWITCH_OWNER_ID")
 class Bot(commands.AutoBot):
     def __init__(self, *, token_database: asqlite.Pool, subs: list[eventsub.SubscriptionPayload]) -> None:
         self.token_database = token_database
+        self.command_replies: dict[str, str] = {}
+        self.dynamic_command_names: set[str] = set()
+        self._reserved_command_names: set[str] = set()
+        self.command_save_lock = asyncio.Lock()
 
         super().__init__(
             client_id=CLIENT_ID,
@@ -49,6 +61,139 @@ class Bot(commands.AutoBot):
 
     async def setup_hook(self) -> None:
         await self.add_component(MyComponent(self))
+        self._reserved_command_names = set(self.commands)
+        self.command_replies = self._read_command_replies()
+        self._register_dynamic_commands()
+
+        adapter = self._adapter
+        if not isinstance(adapter, web.AiohttpAdapter):
+            raise RuntimeError("The command editor requires TwitchIO's AiohttpAdapter.")
+        adapter.router.add_get("/", self.commands_page)
+        adapter.router.add_get("/api/commands", self.get_commands)
+        adapter.router.add_put("/api/commands", self.save_commands)
+
+    @staticmethod
+    def _validate_command_replies(data: object) -> dict[str, str]:
+        if not isinstance(data, list):
+            raise ValueError("Commands must be provided as a list.")
+
+        commands_by_name: dict[str, str] = {}
+        for item in data:
+            if not isinstance(item, dict):
+                raise ValueError("Each command must have a name and response.")
+            name = item.get("name")
+            response = item.get("response")
+            if not isinstance(name, str) or not COMMAND_NAME_PATTERN.fullmatch(name):
+                raise ValueError("Command names must be 1-25 lowercase letters, numbers, or underscores.")
+            if not isinstance(response, str) or not response.strip() or len(response) > 450:
+                raise ValueError(f"Command !{name} needs a response of 1-450 characters.")
+            if name in commands_by_name:
+                raise ValueError(f"Command !{name} is listed more than once.")
+
+            try:
+                fields: set[str] = set()
+                for _, field_name, format_spec, conversion in string.Formatter().parse(response):
+                    if field_name is None:
+                        continue
+                    if format_spec or conversion:
+                        raise ValueError
+                    fields.add(field_name)
+            except ValueError as error:
+                raise ValueError(f"Command !{name} has invalid response formatting.") from error
+            if fields - COMMAND_FIELDS:
+                raise ValueError(f"Command !{name} may only use {{user}} and {{args}}.")
+
+            commands_by_name[name] = response
+        return commands_by_name
+
+    def _read_command_replies(self) -> dict[str, str]:
+        try:
+            data = json.loads(COMMANDS_FILE.read_text(encoding="utf-8"))
+            replies = self._validate_command_replies(data)
+        except (OSError, json.JSONDecodeError, ValueError) as error:
+            raise RuntimeError(f"Could not load {COMMANDS_FILE}: {error}") from error
+
+        conflicts = replies.keys() & self._reserved_command_names
+        if conflicts:
+            names = ", ".join(f"!{name}" for name in sorted(conflicts))
+            raise RuntimeError(f"{COMMANDS_FILE} contains built-in command names: {names}")
+        return replies
+
+    def _register_dynamic_commands(self) -> None:
+        for name in self.dynamic_command_names:
+            self.remove_command(name)
+        self.dynamic_command_names.clear()
+
+        def create_callback(command_name: str):
+            async def reply(ctx: commands.Context, *, args: str = "") -> None:
+                text = self.command_replies[command_name].format(
+                    user=ctx.chatter.name,
+                    args=args.strip(),
+                )
+                await ctx.reply(text)
+
+            return reply
+
+        for name in self.command_replies:
+            self.add_command(commands.command(name=name)(create_callback(name)))
+            self.dynamic_command_names.add(name)
+
+    async def commands_page(self, request: aiohttp_web.Request) -> aiohttp_web.Response:
+        return aiohttp_web.FileResponse(Path(__file__).with_name("commands.html"))
+
+    async def get_commands(self, request: aiohttp_web.Request) -> aiohttp_web.Response:
+        commands_data = [
+            {"name": name, "response": response}
+            for name, response in sorted(self.command_replies.items())
+        ]
+        return aiohttp_web.json_response(commands_data)
+
+    async def save_commands(self, request: aiohttp_web.Request) -> aiohttp_web.Response:
+        try:
+            data = json.loads(await request.text())
+            replies = self._validate_command_replies(data)
+        except (ValueError, json.JSONDecodeError) as error:
+            return aiohttp_web.json_response({"error": str(error)}, status=400)
+
+        conflicts = replies.keys() & self._reserved_command_names
+        if conflicts:
+            names = ", ".join(f"!{name}" for name in sorted(conflicts))
+            return aiohttp_web.json_response(
+                {"error": f"These names belong to built-in commands: {names}"},
+                status=400,
+            )
+
+        async with self.command_save_lock:
+            temporary_path: Path | None = None
+            try:
+                with NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=COMMANDS_FILE.parent,
+                    delete=False,
+                ) as temporary_file:
+                    json.dump(
+                        [{"name": name, "response": response} for name, response in replies.items()],
+                        temporary_file,
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                    temporary_file.write("\n")
+                    temporary_path = Path(temporary_file.name)
+                temporary_path.replace(COMMANDS_FILE)
+            except OSError:
+                LOGGER.exception("Failed to save command replies to %s", COMMANDS_FILE)
+                if temporary_path is not None:
+                    try:
+                        temporary_path.unlink(missing_ok=True)
+                    except OSError:
+                        LOGGER.exception("Failed to remove temporary command file %s", temporary_path)
+                return aiohttp_web.json_response({"error": "Could not save commands."}, status=500)
+
+            self.command_replies = replies
+            self._register_dynamic_commands()
+
+        return aiohttp_web.json_response({"saved": len(replies)})
 
     async def event_oauth_authorized(self, payload: twitchio.authentication.UserTokenPayload) -> None:
         await self.add_token(payload.access_token, payload.refresh_token)
@@ -108,14 +253,6 @@ class MyComponent(commands.Component):
     async def event_message(self, payload: twitchio.ChatMessage) -> None:
         print(f"[{payload.broadcaster.name}] - {payload.chatter.name}: {payload.text}")
 
-    @commands.command(name="hi")
-    async def hi(self, ctx: commands.Context) -> None:
-        """Command that replies to the invoker with Hi <name>!
-
-        !hi
-        """
-        await ctx.reply(f"Hi {ctx.chatter}!")
-
     @commands.command(name="say")
     async def say(self, ctx: commands.Context, *, message: str) -> None:
         """Command which repeats what the invoker sends.
@@ -123,46 +260,6 @@ class MyComponent(commands.Component):
         !say <message>
         """
         await ctx.send(message)
-
-    @commands.command(name="drink")
-    async def drink(self, ctx: commands.Context) -> None:
-        """Command that replies to the invoker with a drink message.
-
-        !drink
-        """
-        await ctx.reply(f"I hate you {ctx.chatter}!")
-
-    @commands.command(name="pregnant")
-    async def pregnant(self, ctx: commands.Context) -> None:
-        """Command that replies to the invoker with a pregnant message.
-
-        !pregnant
-        """
-        await ctx.reply("Common misconception, but Bjorn is not pregnant")
-
-    @commands.command(name="gregnant")
-    async def gregnant(self, ctx: commands.Context) -> None:
-        """Command that replies to the invoker with a gregnant message.
-
-        !gregnant
-        """
-        await ctx.reply("Did you mean '!pregnant'?")
-    
-    @commands.command(name="chug")
-    async def chug(self, ctx: commands.Context) -> None:
-        """Command that replies to the invoker with a chug message.
-
-        !chug
-        """
-        await ctx.reply("No, im not chugging sparkling water for free.")
-
-    @commands.command(name="guzzle")
-    async def guzzle(self, ctx: commands.Context) -> None:
-        """Command that replies to the invoker with a guzzle message.
-
-        !guzzle
-        """
-        await ctx.reply("No, im not chugging sparkling water for free.")
 
     @commands.command(name="commands")
     async def list_commands(self, ctx: commands.Context) -> None:
@@ -172,96 +269,6 @@ class MyComponent(commands.Component):
         """
         command_list = sorted(self.bot.commands.keys())
         await ctx.reply(f"Commands: {' | '.join(command_list)}")
-
-    @commands.command(name="tetris")
-    async def tetris(self, ctx: commands.Context) -> None:
-        """Command to control the game of tetris.
-
-        !tetris
-        """
-        await ctx.reply("Coming Soon™.")
-
-    @commands.command(name="play")
-    async def play(self, ctx: commands.Context) -> None:
-        """Command to start a game.
-        
-        !play
-        """
-        await ctx.reply("Coming Soon™.")
-
-    @commands.command(name="washed")
-    async def washed(self, ctx: commands.Context) -> None:
-        """Command that says how washed I am
-
-        !washed
-        """
-        await ctx.reply("Bjorn is very good at gaming.")
-
-    @commands.command(name="missed")
-    async def missed(self, ctx: commands.Context) -> None:
-        """Command that says how washed I am
-
-        !washed
-        """
-        await ctx.reply("Bjorn has missed [number] shots. (yes this is working correctly i just dont have a persistant counter yet)")
-
-    @commands.command(name="adhd")
-    async def adhd(self, ctx: commands.Context) -> None:
-        """Command that ...
-
-        !adhd
-        """
-        await ctx.reply("I forgot...")
-
-    @commands.command(name="duedate")
-    async def duedate(self, ctx: commands.Context) -> None:
-        """Command that ...
-
-        !adhd
-        """
-        await ctx.reply("Wednesday, August 4, 2027")
-
-    @commands.command(name="lore")
-    async def lore(self, ctx: commands.Context) -> None:
-        """Command that gives lore
-
-        !lore
-        """
-        await ctx.reply("Bjorn is, in fact, pregnant.")
-
-    @commands.command(name="poopchecker")
-    async def poopchecker(self, ctx: commands.Context) -> None:
-        """Command that replies with a link for proof
-
-        !poopchecker
-        """
-        await ctx.reply("https://www.youtube.com/shorts/lI3FORtdf7o")
-
-    @commands.command(name="chud")
-    async def chud(self, ctx: commands.Context) -> None:
-        """Command that shares how much of a chud I am
-        
-        !chud
-        """
-        await ctx.reply("I have over 735 hours in tyr.")
-
-    @commands.command(name="lurk")
-    async def lurk(self, ctx: commands.Context) -> None:
-        """Command that
-        
-        !lurk
-        """
-        await ctx.reply("I'm lurking...")
-
-    @commands.command(name="kermegnant")
-    async def kermegnant(self, ctx: commands.Context) -> None:
-        """Command that
-        
-        !kermegnant
-        """
-        await ctx.reply("Bjorn can do a very good impression of Kermit the Frog.")
-
-
 
 async def setup_database(db: asqlite.Pool) -> tuple[list[tuple[str, str]], list[eventsub.SubscriptionPayload]]:
     # Create our token table, if it doesn't exist..

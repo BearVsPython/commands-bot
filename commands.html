@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bot commands</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font: 16px/1.5 system-ui, sans-serif;
+      background: #10131b;
+      color: #eef0f6;
+    }
+    body { margin: 0 auto; max-width: 860px; padding: 32px 20px 60px; }
+    h1 { margin-bottom: 4px; }
+    p { color: #aab1c2; }
+    .panel, .command {
+      background: #191e2a;
+      border: 1px solid #30384a;
+      border-radius: 12px;
+      padding: 18px;
+      margin: 16px 0;
+    }
+    .command { display: grid; gap: 10px; }
+    label { color: #cbd1df; font-size: 14px; }
+    input, textarea, button {
+      box-sizing: border-box;
+      border: 1px solid #3a455b;
+      border-radius: 7px;
+      background: #10131b;
+      color: inherit;
+      font: inherit;
+      padding: 10px 12px;
+    }
+    input, textarea { width: 100%; }
+    textarea { min-height: 76px; resize: vertical; }
+    button { background: #7654db; border-color: #7654db; cursor: pointer; font-weight: 650; }
+    button:hover { background: #8969e8; }
+    button.secondary { background: transparent; border-color: #59647a; }
+    button.danger { background: transparent; border-color: #aa5968; color: #ffb9c3; }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; }
+    .add-fields { display: grid; grid-template-columns: minmax(140px, 1fr) 2fr auto; gap: 10px; align-items: end; }
+    #status { min-height: 24px; color: #aeb8cc; }
+    #status.error { color: #ff9aa9; }
+    @media (max-width: 620px) {
+      .add-fields { grid-template-columns: 1fr; }
+      body { padding: 24px 14px 40px; }
+    }
+  </style>
+</head>
+<body>
+  <h1>Bot commands</h1>
+  <p>Edit the bot's reply commands. The editor is available on this computer at <code>http://localhost:9000</code>.</p>
+  <p>Use <code>{user}</code> for the chatter's name and <code>{args}</code> for text after the command. Replies are limited to 450 characters.</p>
+
+  <section id="commands" aria-live="polite"></section>
+
+  <section class="panel">
+    <h2>Add a command</h2>
+    <div class="add-fields">
+      <label>Command name (without !)
+        <input id="new-name" maxlength="25" placeholder="hello">
+      </label>
+      <label>Reply
+        <input id="new-response" maxlength="450" placeholder="Hi {user}!">
+      </label>
+      <button id="add" type="button">Add</button>
+    </div>
+  </section>
+
+  <div class="actions">
+    <button id="save" type="button">Save changes</button>
+    <button id="reload" class="secondary" type="button">Reload</button>
+  </div>
+  <p id="status" role="status"></p>
+
+  <script>
+    const commandList = document.querySelector("#commands");
+    const status = document.querySelector("#status");
+    let commands = [];
+
+    function setStatus(message, isError = false) {
+      status.textContent = message;
+      status.classList.toggle("error", isError);
+    }
+
+    function render() {
+      commandList.replaceChildren();
+      for (const [index, command] of commands.entries()) {
+        const card = document.createElement("article");
+        card.className = "command";
+
+        const nameLabel = document.createElement("label");
+        nameLabel.textContent = "Command name (without !)";
+        const name = document.createElement("input");
+        name.maxLength = 25;
+        name.value = command.name;
+        name.dataset.field = "name";
+        nameLabel.append(name);
+
+        const responseLabel = document.createElement("label");
+        responseLabel.textContent = "Reply";
+        const response = document.createElement("textarea");
+        response.maxLength = 450;
+        response.value = command.response;
+        response.dataset.field = "response";
+        responseLabel.append(response);
+
+        const remove = document.createElement("button");
+        remove.className = "danger";
+        remove.type = "button";
+        remove.textContent = "Remove";
+        remove.addEventListener("click", () => {
+          commands.splice(index, 1);
+          render();
+        });
+
+        card.append(nameLabel, responseLabel, remove);
+        commandList.append(card);
+      }
+    }
+
+    async function loadCommands() {
+      setStatus("Loading...");
+      try {
+        const response = await fetch("/api/commands");
+        if (!response.ok) throw new Error("Could not load commands.");
+        commands = await response.json();
+        render();
+        setStatus(`${commands.length} commands loaded.`);
+      } catch (error) {
+        setStatus(error.message, true);
+      }
+    }
+
+    document.querySelector("#add").addEventListener("click", () => {
+      const name = document.querySelector("#new-name").value.trim();
+      const response = document.querySelector("#new-response").value;
+      commands.push({ name, response });
+      document.querySelector("#new-name").value = "";
+      document.querySelector("#new-response").value = "";
+      render();
+      setStatus("Command added. Save changes to activate it.");
+    });
+
+    document.querySelector("#save").addEventListener("click", async () => {
+      const updates = [...commandList.querySelectorAll(".command")].map((card) => ({
+        name: card.querySelector('[data-field="name"]').value.trim(),
+        response: card.querySelector('[data-field="response"]').value
+      }));
+      setStatus("Saving...");
+      try {
+        const response = await fetch("/api/commands", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(updates)
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Could not save commands.");
+        commands = updates;
+        render();
+        setStatus(`${result.saved} commands saved and active.`);
+      } catch (error) {
+        setStatus(error.message, true);
+      }
+    });
+
+    document.querySelector("#reload").addEventListener("click", loadCommands);
+    loadCommands();
+  </script>
+</body>
+</html>
