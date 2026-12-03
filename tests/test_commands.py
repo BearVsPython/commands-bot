@@ -12,8 +12,8 @@ os.environ.setdefault("TWITCH_CLIENT_SECRET", "test-secret")
 os.environ.setdefault("TWITCH_BOT_ID", "test-bot")
 os.environ.setdefault("TWITCH_OWNER_ID", "test-owner")
 
-from actions import ActionOutput
-from main import Bot
+from commands_bot.actions import ActionOutput
+from commands_bot.bot import Bot
 
 
 class CommandConfigTests(unittest.TestCase):
@@ -50,17 +50,17 @@ class CommandConfigTests(unittest.TestCase):
 
         self.assertEqual(config["actions"], [{"type": "reply", "response": "Hello {user}"}])
 
-    def test_say_action_uses_shared_chat_message_schema(self) -> None:
+    def test_send_action_uses_shared_chat_message_schema(self) -> None:
         config = self.validate(
             {
                 "name": "sample",
                 "permission": "everyone",
-                "actions": [{"type": "say", "response": "Hello {user}"}],
+                "actions": [{"type": "send", "response": "Hello {user}"}],
                 "enabled": True,
             }
         )
 
-        self.assertEqual(config["actions"], [{"type": "say", "response": "Hello {user}"}])
+        self.assertEqual(config["actions"], [{"type": "send", "response": "Hello {user}"}])
 
     def test_legacy_response_field_is_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "unsupported fields: response"):
@@ -78,7 +78,7 @@ class CommandConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_directory:
             path = Path(temporary_directory) / "commands.json"
             path.write_text(json.dumps({"version": 2, "commands": []}), encoding="utf-8")
-            with patch("main.COMMANDS_FILE", path):
+            with patch("commands_bot.bot.COMMANDS_FILE", path):
                 with self.assertRaisesRegex(RuntimeError, "unsupported format"):
                     Bot._read_command_configs(SimpleNamespace())
 
@@ -171,10 +171,10 @@ class CommandPermissionTests(unittest.IsolatedAsyncioTestCase):
 
         context.reply.assert_not_awaited()
 
-    async def test_say_action_sends_without_replying(self) -> None:
+    async def test_send_action_sends_without_replying(self) -> None:
         bot = self.make_bot()
         bot.command_config_by_name["sample"]["actions"] = [
-            {"type": "say", "response": "Hello {user}"}
+            {"type": "send", "response": "Hello {user}"}
         ]
         bot.state.apply_actions = AsyncMock(
             return_value=({}, [ActionOutput("Hello {user}", {}, "send")])

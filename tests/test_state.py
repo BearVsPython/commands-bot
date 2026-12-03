@@ -9,8 +9,8 @@ os.environ.setdefault("TWITCH_CLIENT_SECRET", "test-secret")
 os.environ.setdefault("TWITCH_BOT_ID", "test-bot")
 os.environ.setdefault("TWITCH_OWNER_ID", "test-owner")
 
-from actions import ActionOutput
-from main import PersistentState
+from commands_bot.actions import ActionOutput
+from commands_bot.state import PersistentState
 
 
 class PersistentStateTests(unittest.IsolatedAsyncioTestCase):
@@ -80,11 +80,11 @@ class PersistentStateTests(unittest.IsolatedAsyncioTestCase):
             [ActionOutput("Missed {state.missed_shots}", {"missed_shots": 1, "notes": []}, "reply")],
         )
 
-    async def test_say_action_outputs_a_regular_chat_message(self) -> None:
+    async def test_send_action_outputs_a_regular_chat_message(self) -> None:
         state = PersistentState(self.state_path)
 
         _, outputs = await state.apply_actions(
-            [{"type": "say", "response": "Hello {user}"}],
+            [{"type": "send", "response": "Hello {user}"}],
             user="viewer",
             args="",
         )

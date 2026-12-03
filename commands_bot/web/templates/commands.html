@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bot commands and state</title>
+  <link rel="stylesheet" href="/static/commands.css">
+</head>
+<body>
+  <h1>Bot commands and state</h1>
+
+  <section>
+    <h2>Commands</h2>
+    <div class="panel">
+      <h3>Add command</h3>
+      <div class="form-grid command-create-fields">
+        <label>Command name (without !)
+          <input id="new-command-name" maxlength="25" placeholder="hello" title="Command names cannot contain spaces and must use lowercase letters, numbers, or underscores.">
+        </label>
+        <label>Permission
+          <select id="new-command-permission"></select>
+        </label>
+        <label>Status
+          <select id="new-command-enabled">
+            <option value="true">Enabled</option>
+            <option value="false">Disabled</option>
+          </select>
+        </label>
+      </div>
+      <div class="actions-header" title="Actions run from top to bottom in the order shown. Drag an action to reorder it.">Actions</div>
+      <div id="new-command-actions" class="actions-list"></div>
+      <div class="actions">
+        <button id="add-new-command-action" class="secondary" type="button">Add action</button>
+        <button id="add-command" type="button">Add command</button>
+      </div>
+    </div>
+    <p>Commands run actions in order. Reply actions send a reply; Send actions send a regular chat message. Commands without a message action stay silent. Message actions can use <code>{user}</code>, <code>{args}</code>, and scalar state values such as <code>{state.notes}</code>; Append to list can use <code>{args}</code> or <code>{user}</code>. Command edits save automatically; additions, removals, and enable changes save immediately. Disabled commands stay saved but do not run in chat.</p>
+    <div id="commands" class="command-list"></div>
+  </section>
+
+  <section class="panel">
+    <h2>State variables</h2>
+    <div class="add-fields">
+      <label>New variable name
+        <input id="new-variable-name" maxlength="50" placeholder="variable_name" title="Variable names cannot contain spaces; use underscores instead.">
+      </label>
+      <label>Type
+        <select id="new-variable-type">
+          <option value="number">Number</option>
+          <option value="text">Text</option>
+          <option value="list">List</option>
+          <option value="object">Object</option>
+          <option value="boolean">Boolean</option>
+          <option value="null">Null</option>
+        </select>
+      </label>
+      <button id="add-variable" type="button">Add variable</button>
+    </div>
+    <div id="variables" class="variable-list"></div>
+    <div class="actions">
+      <button id="save-state" type="button">Save state</button>
+    </div>
+  </section>
+
+  <div class="actions">
+    <button id="reload" class="secondary" type="button">Reload</button>
+    <button id="retry-commands" class="secondary" type="button" hidden>Retry saving commands</button>
+  </div>
+  <p id="status" role="status"></p>
+
+  <script src="/static/commands.js" defer></script>
+</body>
+</html>
